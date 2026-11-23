@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using UnityEditor;
@@ -31,8 +32,18 @@ namespace Aketsuki.UnityMcp.Editor
     /// </summary>
     internal static class CaptureSupport
     {
-        /// <summary>截图默认落在指令目录下的 screenshots/，覆盖写，不堆积历史图</summary>
-        public const string ScreenshotFolder = "screenshots";
+        /// <summary>
+        /// 截图固定落在工程 <c>Temp/UnityMcpScreenshots</c> 下，绝不写进 <c>Assets/</c>。
+        /// <para>
+        /// 2026-11-23 事故：调用方把 <c>path</c>（截图输出路径）误填成 Prefab 资产路径，
+        /// 一张 22KB 的 PNG 直接覆盖了 <c>.prefab</c>。截图输出从此<b>不接受外部路径</b>，
+        /// 固定到工程 Temp 并自动命名；Temp 不入库、不参与 AssetDatabase 导入，是最安全的落点。
+        /// </para>
+        /// </summary>
+        public const string ScreenshotFolderName = "UnityMcpScreenshots";
+
+        /// <summary>截图固定输出目录：<c>&lt;项目根&gt;/Temp/UnityMcpScreenshots</c></summary>
+        public static string ScreenshotDirectory => Path.Combine(CommandPathUtil.ProjectRoot, "Temp", ScreenshotFolderName);
 
         /// <summary>
         /// 解析 <c>crop</c> 参数。缺省 <see cref="CaptureCrop.Frame"/>。
@@ -60,21 +71,39 @@ namespace Aketsuki.UnityMcp.Editor
             }
         }
 
-        /// <summary>默认输出路径：<c>&lt;指令目录&gt;/screenshots/&lt;view&gt;-latest.png</c></summary>
+        /// <summary>
+        /// 输出路径：<c>&lt;项目根&gt;/Temp/UnityMcpScreenshots/&lt;targettype&gt;_&lt;时间戳&gt;.png</c>。
+        /// <para>时间戳精确到毫秒；同一毫秒重名时追加序号，保证不覆盖已有图。</para>
+        /// </summary>
         public static string DefaultOutputPath(string view)
         {
-            return Path.Combine(
-                Path.Combine(CommandPathUtil.DefaultCommandDirectory, ScreenshotFolder),
-                view + "-latest.png");
+            var name = view + "_" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
+            var fullPath = Path.Combine(ScreenshotDirectory, name + ".png");
+            for (var i = 2; File.Exists(fullPath); i++)
+            {
+                fullPath = Path.Combine(ScreenshotDirectory, name + "_" + i.ToString(CultureInfo.InvariantCulture) + ".png");
+            }
+
+            return fullPath;
         }
 
-        /// <summary>解析并确保输出目录存在</summary>
-        public static string ResolveOutputPath(CommandContext context, string view)
+        /// <summary>
+        /// 取截图输出路径并确保目录存在。
+        /// <para>
+        /// <b>不读 <c>path</c> 参数</b>：传了也只记一条 warning，绝不再拿它当输出目标
+        /// （防的是"把 Prefab 资产路径填进 path，PNG 覆盖 .prefab"那类事故）。
+        /// </para>
+        /// </summary>
+        public static string ResolveOutputPath(CommandContext context, string view, List<string> warnings = null)
         {
-            var raw = context.Args.GetString("path", null);
-            var path = string.IsNullOrEmpty(raw) ? DefaultOutputPath(view) : raw;
-            var fullPath = CommandPathUtil.Resolve(path, CommandPathUtil.GetDirectoryOf(context.Source?.FilePath));
+            if (context.Args.Has("path") && warnings != null)
+            {
+                warnings.Add("path 参数已停用：截图固定写入 " +
+                             Path.Combine(ScreenshotDirectory, "<targettype>_<时间戳>.png") +
+                             "；本次传入的 path 已被忽略（不会覆盖任何资产）");
+            }
 
+            var fullPath = DefaultOutputPath(view);
             var directory = Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
             {
@@ -752,7 +781,7 @@ namespace Aketsuki.UnityMcp.Editor
             var frame = crop == CaptureCrop.Full ? full : WindowCapture.Crop(full, cropped);
             frame = WindowCapture.Scale(frame, ParseScale(context));
 
-            var path = ResolveOutputPath(context, viewName);
+            var path = ResolveOutputPath(context, viewName, warnings);
             return Save(path, frame, viewName, "printwindow", cropped, warnings);
         }
 

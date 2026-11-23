@@ -441,9 +441,9 @@ CommandRegistry.Default.RegisterInstance("my.cmd", new MyCommand(dependency));
 | `command.cleanup` | 清理指令目录下"用过"的文件与缓存截图，防膨胀。作用域严格限制在指令目录（含任意层子目录）内，删前二次校验，绝不越界。`target`：`done`(默认，只清 `_done`)/`files`(只清根下未归档 `.json`)/`screenshots`(只清子目录里的 `*.png/jpg`)/`all`(三者都清)；`olderThanMinutes` 按修改时间过滤（**截图默认 60**，按时间差豁免、不看自然日）；`dryRun` 只统计不删 | `target`, `olderThanMinutes`, `dryRun` |
 | `consent.list` | 列出敏感操作确认记录（pending / allowed / rejected / expired / failed），新的在前 | `limit`(默认 10，上限 50) |
 | `consent.fetch` | 查询某次确认的结果；返回成功只代表"查到了记录"，结论看 `data.state` | `id`(必填，即上一条指令返回的 `consentId`) |
-| `capture.scene` | 截 SceneView 当前画面（**含 Gizmos / 网格 / Overlay**），存 PNG；结果里带 `path` + `mimeType`，MCP 桥会自动把图片内联回给 AI | `path`, `crop`, `view`, `select`, `scale` |
-| `capture.game` | 截 GameView：Play 中走窗口截屏（所见即所得）；**编辑模式下降级为相机渲染，不含 Overlay UI**（`warnings` 会明说） | `path`, `crop`, `select`, `scale` |
-| `capture.prefab` | 截 Prefab 编辑模式的画面（复用 SceneView 截屏，含 Gizmos）；未打开时 `openPrefab:true` 可自动进入编辑模式（**有副作用**）。`frame` 默认 **true**：截图前直接把 SceneView 相机框到 Prefab 内容（或 `frameTarget` 指的那个节点）上，不再依赖人手按 `F`——prefab 写操作会把 Stage 相机重置成空白 / 吊远，写后立刻截图必踩（IMPR-024） | `path`, `crop`, `view`, `select`, `scale`, `prefab`, `openPrefab`, `frame`(默认 true), `frameTarget` |
+| `capture.scene` | 截 SceneView 当前画面（**含 Gizmos / 网格 / Overlay**），存 PNG；结果里带 `path` + `mimeType`，MCP 桥会自动把图片内联回给 AI | `crop`, `view`, `select`, `scale` |
+| `capture.game` | 截 GameView：Play 中走窗口截屏（所见即所得）；**编辑模式下降级为相机渲染，不含 Overlay UI**（`warnings` 会明说） | `crop`, `select`, `scale` |
+| `capture.prefab` | 截 Prefab 编辑模式的画面（复用 SceneView 截屏，含 Gizmos）；未打开时 `openPrefab:true` 可自动进入编辑模式（**有副作用**）。`frame` 默认 **true**：截图前直接把 SceneView 相机框到 Prefab 内容（或 `frameTarget` 指的那个节点）上，不再依赖人手按 `F`——prefab 写操作会把 Stage 相机重置成空白 / 吊远，写后立刻截图必踩（IMPR-024） | `crop`, `view`, `select`, `scale`, `prefab`, `openPrefab`, `frame`(默认 true), `frameTarget` |
 
 > **指令文件生命周期（防膨胀）**：`command.cleanup` 用于事后批量清理已攒下的指令文件；控制台窗口另有「执行后删除文件」(`DeleteAfterRun`) 开关——开启后 `CommandAutoRunner` 在指令文件执行成功后**直接删除该文件**，且**优先于**「归档到 `_done`」。`DeleteAfterRun` 是全局偏好（默认关），与 `ArchiveAfterRun` 同处控制台；HTTP 下发路径本就不落盘文件，无需清理。
 >
@@ -677,13 +677,18 @@ Modal_Confirm              (铺满全屏)
 
 | 参数 | 适用 | 说明 |
 | --- | --- | --- |
-| `path` | 全部 | 输出 PNG。默认 `<指令目录>/screenshots/<view>-latest.png`，**覆盖写**，不堆积历史图 |
 | `crop` | 全部 | `frame`(默认，相机视口) / `window`(整个 EditorWindow) / `full`(整个 Unity 窗口) |
 | `view` | scene / prefab | `SceneView` 索引；缺省取 `lastActiveSceneView`。没有打开任何 SceneView 时**直接失败**，不替你开窗 |
 | `select` | 全部 | 截图前临时选中某节点，截完还原。**注意下面这条限制** |
 | `scale` | 全部 | 后置缩放（0.1–4，默认 1）。CPU 双线性，不走 `Graphics.Blit`（线性色彩空间下 Blit 会改颜色） |
 | `prefab` | prefab | Prefab 资产路径或名字；不给则要求当前已在 Prefab 编辑模式 |
 | `openPrefab` | prefab | `true` 时自动 `PrefabStageUtility.OpenPrefab` 进入编辑模式（**有副作用**，默认 false） |
+
+**输出路径不再接受参数**（2026-11-23）：一律写到 `<工程根>/Temp/UnityMcpScreenshots/<targettype>_<时间戳>.png`，
+时间戳精确到毫秒，同毫秒重名追加序号，不覆盖旧图。`Temp` 不入库也不被 Unity 当资产导入。
+旧版 `path` 参数已从 schema 移除；即使强传也**只忽略 + 写 warning**，绝不拿来当输出目标
+——曾有人把 `path` 误填成 Prefab 资产路径，一张 22KB 的 PNG 直接覆盖了 `.prefab`。
+`command.cleanup target=screenshots` 只清指令目录里的旧截图，不会碰这个新目录。
 
 **不提供 `width` / `height`**：窗口截屏的分辨率由窗口决定，声称能设尺寸只会骗人。
 要固定尺寸就用 `scale` 后置缩放，或者看返回里的实际像素。
@@ -692,7 +697,7 @@ Modal_Confirm              (铺满全屏)
 
 ```jsonc
 {
-  "path": "D:/…/screenshots/scene-latest.png",
+  "path": "D:/…/Temp/UnityMcpScreenshots/scene_20261123-171234-567.png",
   "mimeType": "image/png",              // 有这个字段的，MCP 桥会自动内联图片
   "view": "scene",
   "width": 1070, "height": 509,         // 实际像素，不是请求值

@@ -16,13 +16,13 @@ namespace Aketsuki.UnityMcp.Editor
     /// 没说明"少了什么"的截图比没有截图更危险。</item>
     /// </list>
     /// <para>
-    /// 参数：path（默认 &lt;指令目录&gt;/screenshots/game-latest.png）、
-    /// crop（frame 剥掉 GameView 工具栏 / window 整个 GameView 窗口；full 仅对 Play 的窗口截屏有意义）、
+    /// 输出固定到工程 Temp/UnityMcpScreenshots/game_&lt;时间戳&gt;.png，<b>不接受 path 参数</b>（传了也忽略）。
+    /// 参数：crop（frame 剥掉 GameView 工具栏 / window 整个 GameView 窗口；full 仅对 Play 的窗口截屏有意义）、
     /// select（截图前临时选中，截完还原；编辑模式下对画面基本无影响）、scale（后置缩放）。
     /// </para>
     /// </summary>
     [Command("capture.game", Description = "截取 GameView 画面（Play 中为所见即所得；编辑模式降级为相机渲染且不含 Overlay UI）",
-        Usage = "path: string, crop: frame|window|full, select: any, scale: number",
+        Usage = "crop: frame|window|full, select: any, scale: number",
         EditorOnly = true)]
     public sealed class CaptureGameCommand : ICommand
     {
@@ -108,7 +108,7 @@ namespace Aketsuki.UnityMcp.Editor
                         warnings.Add($"用的不是 GameView 的相机，而是场景里的 {candidate.name}");
                     }
 
-                    var path = CaptureSupport.ResolveOutputPath(context, "game");
+                    var path = CaptureSupport.ResolveOutputPath(context, "game", warnings);
                     var result = CaptureSupport.Save(
                         path, frame, "game", "camera-render",
                         new RectInt(0, 0, frame.Width, frame.Height), warnings);

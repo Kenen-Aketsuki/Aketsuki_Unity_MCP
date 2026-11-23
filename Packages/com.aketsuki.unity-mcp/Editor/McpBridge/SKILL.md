@@ -421,7 +421,7 @@ Unity 没启动时 `tools/list` 仍会在半秒内返回元工具，调用会得
 典型用法：
 
 ```bash
-# 1) 先看一眼当前场景（默认覆盖写 <指令目录>/screenshots/scene-latest.png）
+# 1) 先看一眼当前场景（固定写到 <工程根>/Temp/UnityMcpScreenshots/scene_<时间戳>.png）
 send.py capture.scene
 
 # 2) 只看画面、不要工具栏：crop=window 是整窗，frame 是相机视口
@@ -468,6 +468,9 @@ image content（单张上限 2 MB，超了只回路径）。
    "哪个字段不对"。先截图定位，再用文本查值，比盲调字段快得多。
 6. **`openPrefab:true` 会把编辑器当前编辑对象切走**，而且场景有未保存改动时本指令会拒绝执行
    （避免弹保存框把主线程卡住）。切完记得自己提醒用户回到原场景。
+7. **`capture.*` 不接受 `path`**（2026-11-23）：输出固定到 `<工程根>/Temp/UnityMcpScreenshots/<targettype>_<时间戳>.png`。
+   千万别把 Prefab 资产路径填到 `path` —— 旧版本会直接把 PNG 覆盖写到那个 `.prefab` 上（真出过事故）。
+   现在即使传了也只会被忽略并记一条 warning；`prefab` 参数才是给截图指定目标的那个。
 
 ## 运行时指令（Play 模式干预，默认关闭）
 

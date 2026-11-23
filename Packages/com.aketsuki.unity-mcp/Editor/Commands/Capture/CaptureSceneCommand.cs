@@ -15,15 +15,15 @@ namespace Aketsuki.UnityMcp.Editor
     /// 默认<b>不动相机</b>：截的就是用户当前视角。要"对准某个对象"得改视角，本指令不做这件事。
     /// </para>
     /// <para>
-    /// 参数：path（默认 &lt;指令目录&gt;/screenshots/scene-latest.png，覆盖写）、
-    /// crop（frame 只裁场景画布 / window 整个 SceneView 窗口 / full 整个 Unity 窗口）、
+    /// 输出固定到工程 Temp/UnityMcpScreenshots/scene_&lt;时间戳&gt;.png，<b>不接受 path 参数</b>（传了也忽略）。
+    /// 参数：crop（frame 只裁场景画布 / window 整个 SceneView 窗口 / full 整个 Unity 窗口）、
     /// view（SceneView 索引，缺省取当前激活的那个）、
     /// select（截图前临时选中某个节点，截完还原）、
     /// scale（后置缩放，默认 1）。
     /// </para>
     /// </summary>
     [Command("capture.scene", Description = "截取 SceneView 画面（含 Gizmos/网格/Overlay），返回 PNG 路径与实际像素",
-        Usage = "path: string, crop: frame|window|full, view: int, select: any, scale: number",
+        Usage = "crop: frame|window|full, view: int, select: any, scale: number",
         EditorOnly = true)]
     public sealed class CaptureSceneCommand : ICommand
     {

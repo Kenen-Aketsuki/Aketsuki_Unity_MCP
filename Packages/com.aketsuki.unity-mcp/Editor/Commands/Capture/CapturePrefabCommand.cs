@@ -28,7 +28,7 @@ namespace Aketsuki.UnityMcp.Editor
     /// openPrefab（默认 false，true 时自动进入编辑模式）、
     /// frame（默认 <b>true</b>，截图前把相机框到 Prefab 内容上）、
     /// frameTarget（可选，只框某个节点；给了它 frame 自动为 true）、
-    /// path / crop / view / select / scale 同 <c>capture.scene</c>。
+    /// crop / view / select / scale 同 <c>capture.scene</c>；输出固定到工程 Temp 目录，不接受 path 参数（传了也忽略）。
     /// <para>
     /// IMPR-024：<c>frame</c> 默认开，是因为 prefab 写操作会把 Stage 相机重置成"空白蓝底 / 镜头拉很远"，
     /// 而那正是"写完立刻截图复核"的必踩组合。想保留自己调好的取景就显式传 <c>frame: false</c>。
@@ -36,7 +36,7 @@ namespace Aketsuki.UnityMcp.Editor
     /// </para>
     /// </summary>
     [Command("capture.prefab", Description = "截取 Prefab 编辑模式的画面（含 Gizmos）；未打开时可 openPrefab 进入后再截",
-        Usage = "path: string, crop: frame|window|full, view: int, select: any, scale: number, prefab: string, openPrefab: bool, frame: bool, frameTarget: string",
+        Usage = "crop: frame|window|full, view: int, select: any, scale: number, prefab: string, openPrefab: bool, frame: bool, frameTarget: string",
         EditorOnly = true)]
     public sealed class CapturePrefabCommand : ICommand
     {
