@@ -98,9 +98,8 @@ namespace Aketsuki.UnityMcp.Editor
         {
             if (context.Args.Has("path") && warnings != null)
             {
-                warnings.Add("path 参数已停用：截图固定写入 " +
-                             Path.Combine(ScreenshotDirectory, "<targettype>_<时间戳>.png") +
-                             "；本次传入的 path 已被忽略（不会覆盖任何资产）");
+                warnings.Add("path 参数已停用：截图固定写入 " + ScreenshotDirectory +
+                             " 下的 <targettype>_<时间戳>.png；本次传入的 path 已被忽略（不会覆盖任何资产）");
             }
 
             var fullPath = DefaultOutputPath(view);
