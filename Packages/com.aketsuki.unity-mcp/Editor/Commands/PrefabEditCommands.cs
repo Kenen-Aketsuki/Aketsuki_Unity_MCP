@@ -1375,10 +1375,11 @@ namespace Aketsuki.UnityMcp.Editor
     /// 只读：LoadPrefabContents 后走与 <c>scene.hierarchy</c> 同一套节点序列化，不做保存。
     /// B1/B3 在 Prefab 上操作前，先用它确认父节点路径与目标组件。
     /// </para>
-    /// <para>参数：prefab（必填）、maxDepth（默认 -1 不限深，0 = 只列根）</para>
+    /// <para>参数：prefab（必填）、maxDepth（默认 -1 不限深，0 = 只列根）、
+    /// limit（默认 0 不限，节点预算）、includeComponents（默认 true）、compact（默认 false，改出文本大纲）</para>
     /// </summary>
     [Command("prefab.tree", Description = "列出 Prefab 资产的节点树（路径/组件/激活态，只读）",
-        Usage = "prefab: string, maxDepth: int",
+        Usage = "prefab: string, maxDepth: int, limit: int, includeComponents: bool, compact: bool",
         EditorOnly = true)]
     public sealed class PrefabTreeCommand : ICommand
     {
@@ -1387,6 +1388,9 @@ namespace Aketsuki.UnityMcp.Editor
 #if UNITY_EDITOR
             var prefabPath = PrefabEditUtil.NormalizePrefabPath(context, context.Args.RequireString("prefab"));
             var maxDepth = context.Args.GetInt("maxDepth", -1);
+            var limit = context.Args.GetInt("limit", 0);
+            var includeComponents = context.Args.GetBool("includeComponents", true);
+            var compact = context.Args.GetBool("compact", false);
 
             // 批次内前面几条指令可能刚改过这个 Prefab：优先读会话里的内存态，
             // 否则读到的是磁盘上"最后一次提交"的样子，会把已经改好的节点看成不存在
@@ -1401,19 +1405,74 @@ namespace Aketsuki.UnityMcp.Editor
 
             try
             {
-                var total = 0;
                 var instances = 0;
-                var nodes = Visit(root.transform, 0, maxDepth, ref total, ref instances);
+                // 三个开关默认值等于旧行为，见 NodeTreeWalker 类注释
+                var walker = new NodeTreeWalker(maxDepth, limit, includeComponents, compact);
+
+                // 「是不是嵌套实例」只对 Prefab 有意义，所以留在本指令里用回调注入，
+                // 不塞进 scene.hierarchy 也在用的共享遍历器
+                walker.ExtraNodeInfo = (item, node) =>
+                {
+                    if (AttachInstanceInfo(item, node))
+                    {
+                        instances++;
+                    }
+                };
+                // compact 大纲只标实例根：内部节点也带状态的话，13 个实例会变成几十条噪音注释
+                walker.OutlineSuffix = node =>
+                {
+                    if (!IsInstanceRoot(node))
+                    {
+                        return null;
+                    }
+
+                    instances++;
+                    return DescribeInstanceRoot(node);
+                };
 
                 var result = JsonValue.NewObject();
                 result.Set("prefab", JsonValue.Of(prefabPath));
-                result.Set("count", JsonValue.Of(total));
+                result.Set("maxDepth", JsonValue.Of(maxDepth));
+                result.Set("limit", JsonValue.Of(limit));
+                result.Set("includeComponents", JsonValue.Of(includeComponents));
+
+                if (compact)
+                {
+                    var lines = new List<string>();
+                    walker.AppendOutline(root.transform, 0, lines);
+                    result.Set("compact", JsonValue.Of(true));
+                    result.Set("outline", JsonValue.Of(string.Join("\n", lines.ToArray())));
+                    result.Set("outlineLines", JsonValue.Of(lines.Count));
+                }
+                else
+                {
+                    var node = walker.BuildJson(root.transform, 0);
+                    result.Set("nodes", node ?? JsonValue.Null);
+                }
+
+                result.Set("count", JsonValue.Of(walker.Count));
                 result.Set("instanceCount", JsonValue.Of(instances));
-                result.Set("nodes", nodes);
-                return CommandResult.Ok(
-                    $"Prefab 共 {total} 个节点（maxDepth={maxDepth}"
-                    + (instances > 0 ? $"，其中 {instances} 个是嵌套 Prefab 实例" : string.Empty) + "）",
-                    result);
+                // 必须在遍历**之后**落字段：走满 limit 是遍历过程中才知道的，
+                // 放在前面会写出 truncated=false 却同时说着"已截断"（2026-11-24 实测踩到）
+                result.Set("truncated", JsonValue.Of(walker.Truncated));
+
+                var detail = $"maxDepth={maxDepth}";
+                if (limit > 0)
+                {
+                    detail += $"，limit={limit}";
+                }
+
+                if (instances > 0)
+                {
+                    // 截断时只统计到写出的那部分；限定写在 TruncatedHint 里，
+                    // 这里再套一层括号会变成"（…（仅已写出部分））"
+                    detail += $"，其中 {instances} 个是嵌套 Prefab 实例";
+                }
+
+                var message = compact
+                    ? $"Prefab 大纲：{walker.Count} 行（{detail}）"
+                    : $"Prefab 共 {walker.Count} 个节点（{detail}）";
+                return CommandResult.Ok(message + walker.TruncatedHint(), result);
             }
             finally
             {
@@ -1428,28 +1487,9 @@ namespace Aketsuki.UnityMcp.Editor
 #endif
         }
 
-        private static JsonValue Visit(Transform node, int depth, int maxDepth, ref int total, ref int instances)
-        {
-            total++;
-            var item = SceneQueryCommandsUtil.NodeToJson(node);
-            item.Set("childCount", JsonValue.Of(node.childCount));
-            AttachInstanceInfo(item, node, ref instances);
-
-            var children = JsonValue.NewArray();
-            if (maxDepth < 0 || depth < maxDepth)
-            {
-                for (var i = 0; i < node.childCount; i++)
-                {
-                    children.Add(Visit(node.GetChild(i), depth + 1, maxDepth, ref total, ref instances));
-                }
-            }
-
-            item.Set("children", children);
-            return item;
-        }
-
         /// <summary>
-        /// 给节点补上"我是不是嵌套 Prefab 实例、来自哪个资产"（FEAT-016 顺带的缺口之二）。
+        /// 给节点补上"我是不是嵌套 Prefab 实例、来自哪个资产"（FEAT-016 顺带的缺口之二），
+        /// 返回<b>是否是实例根</b>——计数交给调用方，否则 JSON 与 compact 两条路径会各数一遍。
         /// <para>
         /// 原来树里看不出实例身份：嵌套实例在 YAML 里是 <c>!u!1001</c> 的 PrefabInstance 块，
         /// 排查"这个节点为什么没跟着源 Prefab 变"只能回头翻 YAML。
@@ -1458,22 +1498,20 @@ namespace Aketsuki.UnityMcp.Editor
         /// </para>
         /// <para>非实例节点不加字段（而不是加 <c>false</c>）：老调用方解析不受影响，树也不会平白变大。</para>
         /// </summary>
-        private static void AttachInstanceInfo(JsonValue item, Transform node, ref int instances)
+        private static bool AttachInstanceInfo(JsonValue item, Transform node)
         {
             var status = PrefabUtility.GetPrefabInstanceStatus(node.gameObject);
             if (status == PrefabInstanceStatus.NotAPrefab)
             {
-                return;
+                return false;
             }
 
             // 注意：实例**内部**的节点（比如 RedDot 下的 sign）GetPrefabInstanceStatus 也是 Connected，
             // 所以"是不是实例"和"是不是实例根"是两件事。计数只数根，
             // 否则一个带 3 个子节点的实例会被记成 4 个实例，跟 YAML 里的 PrefabInstance 块对不上。
-            var nearestRoot = PrefabUtility.GetNearestPrefabInstanceRoot(node.gameObject);
-            var isRoot = nearestRoot == node.gameObject;
+            var isRoot = IsInstanceRoot(node);
             if (isRoot)
             {
-                instances++;
                 item.Set("isPrefabInstanceRoot", JsonValue.Of(true));
             }
 
@@ -1489,6 +1527,31 @@ namespace Aketsuki.UnityMcp.Editor
                     item.Set("sourceAsset", JsonValue.Of(assetPath));
                 }
             }
+
+            return isRoot;
+        }
+
+        /// <summary>是不是嵌套 Prefab 实例的根（实例内部节点不算，见 AttachInstanceInfo 的注释）</summary>
+        private static bool IsInstanceRoot(Transform node)
+        {
+            if (PrefabUtility.GetPrefabInstanceStatus(node.gameObject) == PrefabInstanceStatus.NotAPrefab)
+            {
+                return false;
+            }
+
+            return PrefabUtility.GetNearestPrefabInstanceRoot(node.gameObject) == node.gameObject;
+        }
+
+        /// <summary>
+        /// compact 大纲里的实例根标注：<c>&lt;Connected&gt; Assets/X.prefab</c>。
+        /// 只标根——内部节点也标的话，一个 3 层实例会变成三条重复注释。
+        /// </summary>
+        private static string DescribeInstanceRoot(Transform node)
+        {
+            var status = PrefabUtility.GetPrefabInstanceStatus(node.gameObject);
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(node.gameObject);
+            var assetPath = source != null ? AssetDatabase.GetAssetPath(source) : null;
+            return "<" + status + ">" + (string.IsNullOrEmpty(assetPath) ? string.Empty : " " + assetPath);
         }
     }
 

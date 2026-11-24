@@ -519,8 +519,22 @@ image content（单张上限 2 MB，超了只回路径）。
 > **`components` 默认只含 Transform / RectTransform（IMPR-018）**：UI 工程里一次 `limit=400`
 > 的快照能回 730 KB，几乎全是每个节点的组件名数组。要看完整组件清单就传
 > `includeComponents: true`；节点上另有 `componentsComplete` 标明这份清单是不是全的，
-> 别把「只剩 Transform」读成「这个节点没有别的组件」。编辑期的 `scene.hierarchy` /
-> `gameobject.find` 不受影响，仍带完整组件。
+> 别把「只剩 Transform」读成「这个节点没有别的组件」。`gameobject.find` 不受影响，
+> 编辑期的 `scene.hierarchy` / `prefab.tree` 也**默认**带完整清单，只有显式传
+> `includeComponents: false` 才裁剪。
+>
+> **编辑期的树也有 `limit` 和 `compact`（FEAT-022，2026-11-24）**：`scene.hierarchy` /
+> `prefab.tree` 的参数是 `target`(或 `prefab`) / `maxDepth` / `limit` / `includeComponents` / `compact`。
+> `limit`（默认 0 = 不限）量的是**写出的节点数**，走满即停、置 `truncated`，结论行给
+> 「调大 limit 或加 maxDepth」的提示——`maxDepth` 造成的缺口不算 `truncated`，那是你要的深度。
+> **`compact: true` 别忽视**：不出 JSON 树，改出缩进文本大纲 `outline`（每行
+> `缩进 + name + [组件]`），实测 `prefab.tree` 154 节点 **86.6 KB → 10.6 KB**、
+> `scene.hierarchy` 502 节点 **249 KB → 29 KB**，看一眼结构够用；
+> 代价是没有 `path` / `selectPath` / `instanceId`，**要回喂给 `component.setField` 之类就得用非 compact**，
+> 或者先用 `gameobject.find` 定位。`prefab.tree` 的 compact 会在实例根行尾标 `<Connected> Assets/X.prefab`。
+> 结论是 `Prefab 大纲：N 行` 还是 `共 N 个节点`，一眼能看出走的是哪条路。
+> 顺带一个实测结论：`includeComponents: false` 只省 **5%**（组件名本来只占 15% 上下，
+> 大头是三个全路径串），**压体积要靠 `compact` 或 `limit`，不要指望裁组件**。
 | `runtime.click` | EventSystem 注入点击 | `target` 或 `position` / `button` / `clicks` / `direct` |
 | `runtime.scroll` | 向 ScrollRect 注入拖拽序列 | `target` / `direction` / `amount` / `mode` / `steps` |
 | `runtime.input` | 写 TMP/UGUI 输入框并触发提交回调 | `target` / `text` / `append` / `submit` |
