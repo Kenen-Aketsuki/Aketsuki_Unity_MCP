@@ -1359,7 +1359,7 @@ namespace Aketsuki.UnityMcp
             // value 为对象时按字段名逐个灌入；数组形式由上面的 Vector/Color 分支处理。
             if (value.IsObject && targetType.IsValueType && targetType != typeof(string))
             {
-                return ConvertStruct(value, targetType, context, fieldName);
+                return ConvertStruct(value, targetType, context, fieldName, nodeResolver);
             }
 
             throw new CommandArgumentException(context.CommandId, "value",
@@ -1480,8 +1480,13 @@ namespace Aketsuki.UnityMcp
         /// <summary>
         /// 把对象形式的 value 按字段名逐个灌入结构体（C8）。每个子字段递归走 <see cref="ConvertValue"/>，
         /// 因此数组 / 颜色 / 嵌套子结构体都能正确转换；子字段名同样兼容 m_ 前缀与候选提示。
+        /// <para>
+        /// <c>nodeResolver</c> 必须透传：结构体里常有节点 / 组件引用（如「一个槽位的表现 + 图标 + 体力条」），
+        /// 丢掉它就只能在场景里找节点，Prefab 编辑模式下必然失败，并错退到只认资源路径的序列化通道。
+        /// </para>
         /// </summary>
-        private static object ConvertStruct(JsonValue value, Type structType, CommandContext context, string fieldName)
+        private static object ConvertStruct(JsonValue value, Type structType, CommandContext context,
+            string fieldName, Func<string, Transform> nodeResolver)
         {
             var instance = Activator.CreateInstance(structType);
             foreach (var key in value.Keys)
@@ -1507,7 +1512,7 @@ namespace Aketsuki.UnityMcp
                 var subType = member.Value.field != null
                     ? member.Value.field.FieldType
                     : member.Value.property.PropertyType;
-                var converted = ConvertValue(value[seg], subType, context, fieldName + "." + seg, null);
+                var converted = ConvertValue(value[seg], subType, context, fieldName + "." + seg, nodeResolver);
                 SetMemberValue(member.Value, instance, converted);
             }
 
