@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -53,29 +53,85 @@ namespace Aketsuki.UnityMcp.Editor
         }
 
         /// <summary>
-        /// 统一生命周期：LoadPrefabContents → edit 回调 → SaveAsPrefabAsset → UnloadPrefabContents。
-        /// 回调抛异常时同样 Unload，不落盘。
+        /// 统一生命周期：<b>批次内共用一份</b> Prefab 内容 → edit 回调 → 提交（SaveAsPrefabAsset）。
+        /// <para>
+        /// 与旧版的差别（BUG-018）：不再每条指令 Load/Unload 一次，而是走
+        /// <see cref="PrefabEditSession"/> —— 同一批次里对同一个 Prefab 连发多条写指令时，
+        /// 大家改的是同一份内存副本，每条成功后提交一次，批次结束才卸载。
+        /// 这样"后一条的 Load 读到前一条还没保存的状态"这类覆盖窗口就不存在了，
+        /// 60 条指令也从 60 次加载降到 1 次。
+        /// </para>
+        /// <para>
+        /// 回调抛异常 / 返回 Failed 时会话被丢弃（<b>不落盘</b>），磁盘上留下的是最后一条成功指令的状态。
+        /// </para>
         /// </summary>
         public static CommandResult EditPrefab(CommandContext context, string prefabPath,
             Func<GameObject, CommandResult> edit)
         {
-            var root = PrefabUtility.LoadPrefabContents(prefabPath);
-            if (root == null)
-            {
-                throw new CommandArgumentException(context.CommandId, "prefab",
-                    $"打不开 Prefab '{prefabPath}'（确认路径存在且有 .prefab 后缀）");
-            }
+            var root = PrefabEditSession.Acquire(context, prefabPath);
 
+            CommandResult result;
             try
             {
-                var result = edit(root);
-                PrefabUtility.SaveAsPrefabAsset(root, prefabPath);
+                result = edit(root);
+            }
+            catch
+            {
+                // 失败即回滚：连带这条指令改到一半的节点一起丢掉，别让它跟着下一次提交落盘
+                PrefabEditSession.Discard(prefabPath);
+                throw;
+            }
+
+            if (result != null && result.Status == CommandStatus.Failed)
+            {
+                PrefabEditSession.Discard(prefabPath);
                 return result;
             }
-            finally
+
+            PrefabEditSession.Commit(prefabPath, root);
+
+            // 场景 2（BUG-018 的另一条线）：这个 Prefab 正开在 Prefab 编辑模式里。
+            // Stage 里是它自己的一份副本，关掉 / 切走 Stage 时 Unity 的 Auto Save 会用那份旧副本
+            // 整体覆盖资产——刚写进去的新节点会静默消失。这里只能提醒，不能替用户关窗。
+            var stageWarning = DescribeOpenPrefabStage(prefabPath);
+            if (stageWarning != null && result != null)
             {
-                PrefabUtility.UnloadPrefabContents(root);
+                result.AddWarning(stageWarning);
             }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 这个 Prefab 是否正被 PrefabStage 打开着（是则返回一句警告，否则 null）。
+        /// <para>
+        /// <c>PrefabStage.prefabAssetPath</c> 在 2022.2 之后改名 <c>assetPath</c>，本包要同时装在
+        /// 2021.3 与 2022.3，只能按版本宏取值（与 <c>CapturePrefabCommand</c> 同一套写法）。
+        /// </para>
+        /// </summary>
+        public static string DescribeOpenPrefabStage(string prefabPath)
+        {
+            var stage = UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage == null)
+            {
+                return null;
+            }
+
+#if UNITY_2022_2_OR_NEWER
+            var openPath = stage.assetPath;
+#else
+            var openPath = stage.prefabAssetPath;
+#endif
+            if (string.IsNullOrEmpty(openPath)
+                || !string.Equals(openPath.Replace('\\', '/'), prefabPath.Replace('\\', '/'),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return "该 Prefab 正开在 Prefab 编辑模式里：Stage 内是独立的一份副本，关闭 / 切走 Stage 时" +
+                   "Unity 的 Auto Save 可能用它覆盖刚写入的资产（本次的新节点会消失）。" +
+                   "落地前请先关掉 Prefab 模式，或重新打开该 Prefab 让 Stage 重载。";
         }
 
         /// <summary>
@@ -88,6 +144,203 @@ namespace Aketsuki.UnityMcp.Editor
                 : new GameObject(name);
             go.transform.SetParent(parent, false);
             return go;
+        }
+
+        /// <summary>
+        /// 开关 Prefab 资产内某个节点的激活态（IMPR-017）。
+        /// <para>
+        /// <c>prefab.setActive</c> 直接调用；<c>gameobject.setActive</c> 带 <c>prefab</c> 参数时也走这里
+        /// ——两条入口共用一套语义，避免"同一个动作在两个域里行为不一样"。
+        /// </para>
+        /// <para>
+        /// <c>includeChildren</c> 与 <c>gameobject.setActive</c> 一致：只切一级子节点（不是整棵子树）。
+        /// 这个口径容易误会，所以结果里回显 <c>changedCount</c>，让人一眼看出到底改了几个。
+        /// </para>
+        /// </summary>
+        public static CommandResult SetActiveOnAsset(CommandContext context, string prefabPath,
+            string targetSpec, bool active, bool includeChildren)
+        {
+            return EditPrefab(context, prefabPath, root =>
+            {
+                var node = SetComponentFieldCommand.ResolvePrefabTarget(root, targetSpec, context);
+
+                var changed = 0;
+                if (node.gameObject.activeSelf != active)
+                {
+                    node.gameObject.SetActive(active);
+                    changed++;
+                }
+
+                var children = includeChildren ? node.childCount : 0;
+                if (includeChildren)
+                {
+                    for (var i = 0; i < node.childCount; i++)
+                    {
+                        var child = node.GetChild(i);
+                        if (child.gameObject.activeSelf != active)
+                        {
+                            child.gameObject.SetActive(active);
+                            changed++;
+                        }
+                    }
+                }
+
+                var path = PrefabEditCommandsUtil.BuildNodePath(node);
+                var data = JsonValue.NewObject();
+                data.Set("prefab", JsonValue.Of(prefabPath));
+                data.Set("path", JsonValue.Of(path));
+                data.Set("active", JsonValue.Of(active));
+                data.Set("includeChildren", JsonValue.Of(includeChildren));
+                data.Set("childCount", JsonValue.Of(children));
+                data.Set("changedCount", JsonValue.Of(changed));
+                data.Set("activeSelf", JsonValue.Of(node.gameObject.activeSelf));
+
+                return CommandResult.Ok(
+                    $"已把 {prefabPath} 里的 {path} 设为 {(active ? "active" : "inactive")}"
+                    + (includeChildren ? $"（含 {children} 个直接子节点，实际改动 {changed} 个）" : string.Empty)
+                    + (changed == 0 ? "（本来就已是该状态，未改动）" : string.Empty),
+                    data);
+            });
+        }
+
+        /// <summary>
+        /// 设置 Prefab 资产内某个节点的自身属性（layer / tag / isStatic）——IMPR-032。
+        /// <para>
+        /// <c>prefab.setProperty</c> 直接调用；<c>gameobject.setProperty</c> 带 <c>prefab</c> 参数时也走这里。
+        /// 参数解析共用 <see cref="SetGameObjectPropertyCommand.ParseSpec"/>，两个域天然同口径。
+        /// </para>
+        /// <para>
+        /// 与 <c>SetActiveOnAsset</c> 有一处**故意不一致**：<c>includeChildren</c> 在这里刷的是
+        /// <b>整棵子树</b>（<c>GetComponentsInChildren</c>），而 setActive 那边只切一级子节点。
+        /// 这是 gameobject 域从 IMPR-002 起就存在的差异，两个域各自保持一致，不互相"对齐"——
+        /// 照抄 setActive 的写法会造出"同一个参数两个域行为不同"的新坑。
+        /// </para>
+        /// </summary>
+        public static CommandResult SetPropertyOnAsset(CommandContext context, string prefabPath, string targetSpec)
+        {
+            var spec = SetGameObjectPropertyCommand.ParseSpec(context);
+
+            return EditPrefab(context, prefabPath, root =>
+            {
+                var node = SetComponentFieldCommand.ResolvePrefabTarget(root, targetSpec, context);
+                var go = node.gameObject;
+
+                if (spec.HasTag)
+                {
+                    SetGameObjectPropertyCommand.ApplyTag(context, go, spec.Tag);
+                }
+
+                // isStatic 的 setter 会把 m_StaticEditorFlags 整体置满 / 清零，
+                // 改前留一份原值，改动后回显 + 清零时给警告（坑见 IMPR-032 反馈单第 3 条）
+                var staticFlagsBefore = 0;
+                if (spec.HasStatic)
+                {
+                    staticFlagsBefore = (int)GameObjectUtility.GetStaticEditorFlags(go);
+                    go.isStatic = spec.IsStatic;
+                }
+
+                var affected = 0;
+                var changed = 0;
+                if (spec.HasLayer)
+                {
+                    ApplyLayer(go, spec.Layer, ref affected, ref changed);
+                    if (spec.IncludeChildren)
+                    {
+                        foreach (var child in node.GetComponentsInChildren<Transform>(true))
+                        {
+                            if (child == node)
+                            {
+                                continue;
+                            }
+
+                            ApplyLayer(child.gameObject, spec.Layer, ref affected, ref changed);
+                        }
+                    }
+                }
+
+                var path = PrefabEditCommandsUtil.BuildNodePath(node);
+                var data = JsonValue.NewObject();
+                data.Set("prefab", JsonValue.Of(prefabPath));
+                data.Set("path", JsonValue.Of(path));
+                data.Set("layer", spec.HasLayer ? JsonValue.Of(go.layer) : JsonValue.Null);
+                data.Set("layerName", spec.HasLayer ? JsonValue.Of(LayerMask.LayerToName(go.layer)) : JsonValue.Null);
+                data.Set("tag", spec.HasTag ? JsonValue.Of(go.tag) : JsonValue.Null);
+                data.Set("isStatic", spec.HasStatic ? JsonValue.Of(go.isStatic) : JsonValue.Null);
+                data.Set("includeChildren", JsonValue.Of(spec.IncludeChildren && spec.HasLayer));
+                data.Set("affectedCount", JsonValue.Of(affected));
+                data.Set("changedCount", JsonValue.Of(changed));
+                if (spec.HasStatic)
+                {
+                    data.Set("staticEditorFlagsBefore", JsonValue.Of(staticFlagsBefore));
+                }
+
+                var parts = new List<string>();
+                if (spec.HasLayer)
+                {
+                    parts.Add($"layer={go.layer}({LayerMask.LayerToName(go.layer)})"
+                              + (spec.IncludeChildren ? $"（含子树 {affected} 个节点，实际改动 {changed} 个）" : string.Empty));
+                }
+
+                if (spec.HasTag)
+                {
+                    parts.Add($"tag={go.tag}");
+                }
+
+                if (spec.HasStatic)
+                {
+                    parts.Add($"isStatic={go.isStatic}");
+                }
+
+                var result = CommandResult.Ok(
+                    $"已设置 {prefabPath} 里的 {path} 的 {string.Join("、", parts.ToArray())}"
+                    + (spec.HasLayer && spec.IncludeChildren && changed == 0 ? "（本来就已是该层，未改动）" : string.Empty),
+                    data);
+
+                // 嵌套实例：改的是"本资产里这个实例的 override"，源 Prefab 不跟着变。
+                // 不说明的话，下一个人看到"改了没生效"又会怀疑指令坏了。
+                var instanceRoot = PrefabUtility.GetNearestPrefabInstanceRoot(go);
+                if (instanceRoot != null && instanceRoot != root)
+                {
+                    var source = PrefabUtility.GetCorrespondingObjectFromSource(instanceRoot);
+                    var sourcePath = source != null ? AssetDatabase.GetAssetPath(source) : null;
+                    result.AddWarning(
+                        $"{path} 属于嵌套 Prefab 实例"
+                        + (string.IsNullOrEmpty(sourcePath) ? string.Empty : $"（{sourcePath}）")
+                        + "：本次只改了这个实例的 override，源 Prefab 不受影响；要改源请用它的 prefab 路径。");
+                }
+
+                if (spec.HasStatic && !spec.IsStatic && staticFlagsBefore != 0)
+                {
+                    result.AddWarning(
+                        $"isStatic=false 把 m_StaticEditorFlags 整体清零了（改前 {DescribeStaticFlags(staticFlagsBefore)}）。"
+                        + "只想取消其中某一项请在编辑器面板 / YAML 里改，容器里没有细分 flags 的直通指令。");
+                }
+
+                return result;
+            });
+        }
+
+        /// <summary>把 StaticEditorFlags 的位值还原成面板上的名字（实测回的是 2147483647 这种数字，对使用者没意义）。</summary>
+        private static string DescribeStaticFlags(int flags)
+        {
+            if (flags == 0)
+            {
+                return "none";
+            }
+
+            var text = ((StaticEditorFlags)flags).ToString();
+            return text == flags.ToString() ? $"0x{flags:X}" : text;
+        }
+
+        /// <summary>给单个节点刷 layer，顺带统计"参与数 / 真的变了数"（幂等判定用）。</summary>
+        private static void ApplyLayer(GameObject go, int layer, ref int affected, ref int changed)
+        {
+            affected++;
+            if (go.layer != layer)
+            {
+                go.layer = layer;
+                changed++;
+            }
         }
 
         /// <summary>
@@ -209,10 +462,15 @@ namespace Aketsuki.UnityMcp.Editor
 
         /// <summary>
         /// copyFrom 的源节点。跨 Prefab 时持有临时加载的 Prefab 内容，Dispose 时卸载（IMPR-003）。
+        /// <para>
+        /// 源 Prefab 在本批次里已有会话（<see cref="PrefabEditSession"/>）时**借用**那份内存态，
+        /// 此时不持有、Dispose 也不卸载它——卸载会把别的指令正在改的东西一起毁掉。
+        /// </para>
         /// </summary>
         public sealed class CopySource : IDisposable
         {
             private GameObject _loadedContents;
+            private readonly bool _crossPrefab;
 
             /// <summary>源节点（当前 Prefab 内，或临时加载的另一个 Prefab 内）</summary>
             public Transform Node { get; private set; }
@@ -225,15 +483,17 @@ namespace Aketsuki.UnityMcp.Editor
 
             public bool IsCrossPrefab
             {
-                get { return _loadedContents != null; }
+                get { return _crossPrefab; }
             }
 
-            internal CopySource(Transform node, string prefabPath, string spec, GameObject loadedContents)
+            internal CopySource(Transform node, string prefabPath, string spec, GameObject loadedContents,
+                bool crossPrefab = false)
             {
                 Node = node;
                 PrefabPath = prefabPath;
                 Spec = spec;
                 _loadedContents = loadedContents;
+                _crossPrefab = crossPrefab || loadedContents != null;
             }
 
             public void Dispose()
@@ -271,6 +531,21 @@ namespace Aketsuki.UnityMcp.Editor
                 assetPath = NormalizeAssetPath(context, assetPath);
                 if (!string.Equals(assetPath, currentPrefabPath, StringComparison.OrdinalIgnoreCase))
                 {
+                    // 本批次里已经打开过这个源 Prefab（前面几条指令写过它）时直接用内存态：
+                    // 磁盘上可能还没有最新改动，也不能为了读一次就把别人的会话卸掉
+                    GameObject openRoot;
+                    if (PrefabEditSession.TryGetOpen(assetPath, out openRoot))
+                    {
+                        var opened = SetComponentFieldCommand.FindInPrefab(openRoot, nodeSpec);
+                        if (opened == null)
+                        {
+                            throw new CommandArgumentException(context.CommandId, "copyFrom",
+                                $"源 Prefab '{assetPath}' 里找不到节点 '{nodeSpec}'（空串表示该 Prefab 根节点）");
+                        }
+
+                        return new CopySource(opened, assetPath, text, null, true);
+                    }
+
                     var contents = PrefabUtility.LoadPrefabContents(assetPath);
                     if (contents == null)
                     {
@@ -1032,15 +1307,79 @@ namespace Aketsuki.UnityMcp.Editor
     }
 
     /// <summary>
+    /// 开关 Prefab 资产内某个节点的激活态（IMPR-017）。
+    /// <para>
+    /// 为什么必须有这条：<c>gameobject.setActive</c> 只在<b>当前已加载场景</b>里找节点，
+    /// 传 <c>prefab</c> 参数会被静默忽略、然后按节点路径命中场景里的同名实例 ——
+    /// 实测踩过：想关 prefab 里的模板节点，结果改的是打开着的场景（<c>Global.unity</c>）里的实例，
+    /// 返回里还带着 <c>sceneName: Global</c>，不看就发现不了。
+    /// </para>
+    /// <para>参数：prefab（必填）、target（必填，节点路径，空串 = 根）、active（默认 true）、
+    /// includeChildren（默认 false，只切一级子节点，与 gameobject.setActive 同口径）</para>
+    /// </summary>
+    [Command("prefab.setActive", Description = "开关 Prefab 资产内节点的激活态（prefab 域的 gameobject.setActive）",
+        Usage = "prefab: string, target: string, active: bool, includeChildren: bool",
+        EditorOnly = true)]
+    public sealed class PrefabSetActiveCommand : ICommand
+    {
+        public CommandResult Execute(CommandContext context)
+        {
+#if UNITY_EDITOR
+            var prefabPath = PrefabEditUtil.NormalizePrefabPath(context, context.Args.RequireString("prefab"));
+            var targetSpec = context.Args.RequireString("target");
+            var active = context.Args.GetBool("active", true);
+            var includeChildren = context.Args.GetBool("includeChildren", false);
+
+            return PrefabEditUtil.SetActiveOnAsset(context, prefabPath, targetSpec, active, includeChildren);
+#else
+            throw new CommandException($"指令 '{context.CommandId}' 只能在编辑器内执行");
+#endif
+        }
+    }
+
+    /// <summary>
+    /// 设置 Prefab 资产内某个节点的自身属性（layer / tag / isStatic）——IMPR-032。
+    /// <para>
+    /// 为什么必须有这条：<c>gameobject.setProperty</c> 只在当前已加载场景里找节点，传 <c>prefab</c>
+    /// 参数会被静默忽略、然后按路径命中场景里的同名实例——与 IMPR-017 的 setActive 完全同型的坑。
+    /// 补上之前，想在 Prefab 资产里改某个节点的 layer，唯一办法是手改 <c>.prefab</c> 的 YAML。
+    /// </para>
+    /// <para>参数：prefab（必填）、target（节点路径，空串 = Prefab 根）、layer（int 或层名）、
+    /// tag（string）、isStatic（bool）、includeChildren（默认 false，只对 layer 生效，
+    /// 刷<b>整棵子树</b>，与 gameobject.setProperty 同口径）</para>
+    /// </summary>
+    [Command("prefab.setProperty",
+        Description = "设置 Prefab 资产内节点的自身属性（layer / tag / isStatic，layer 可连同整棵子树）",
+        Usage = "prefab: string, target: string, layer: int|string, tag: string, isStatic: bool, includeChildren: bool",
+        EditorOnly = true)]
+    public sealed class PrefabSetPropertyCommand : ICommand
+    {
+        public CommandResult Execute(CommandContext context)
+        {
+#if UNITY_EDITOR
+            var prefabPath = PrefabEditUtil.NormalizePrefabPath(context, context.Args.RequireString("prefab"));
+            // target 允许空串（= Prefab 根）：根节点的 layer 决定实例化后挂在哪一层，是真需求。
+            // 与 component.setField 的 IMPR-006 约定一致，也区别于 setActive 那边必须写节点名。
+            var targetSpec = context.Args.GetString("target", string.Empty);
+
+            return PrefabEditUtil.SetPropertyOnAsset(context, prefabPath, targetSpec);
+#else
+            throw new CommandException($"指令 '{context.CommandId}' 只能在编辑器内执行");
+#endif
+        }
+    }
+
+    /// <summary>
     /// 列出 Prefab 资产的节点树（路径 / 组件类型 / 激活状态）——B4。
     /// <para>
     /// 只读：LoadPrefabContents 后走与 <c>scene.hierarchy</c> 同一套节点序列化，不做保存。
     /// B1/B3 在 Prefab 上操作前，先用它确认父节点路径与目标组件。
     /// </para>
-    /// <para>参数：prefab（必填）、maxDepth（默认 -1 不限深，0 = 只列根）</para>
+    /// <para>参数：prefab（必填）、maxDepth（默认 -1 不限深，0 = 只列根）、
+    /// limit（默认 0 不限，节点预算）、includeComponents（默认 true）、compact（默认 false，改出文本大纲）</para>
     /// </summary>
     [Command("prefab.tree", Description = "列出 Prefab 资产的节点树（路径/组件/激活态，只读）",
-        Usage = "prefab: string, maxDepth: int",
+        Usage = "prefab: string, maxDepth: int, limit: int, includeComponents: bool, compact: bool",
         EditorOnly = true)]
     public sealed class PrefabTreeCommand : ICommand
     {
@@ -1049,8 +1388,15 @@ namespace Aketsuki.UnityMcp.Editor
 #if UNITY_EDITOR
             var prefabPath = PrefabEditUtil.NormalizePrefabPath(context, context.Args.RequireString("prefab"));
             var maxDepth = context.Args.GetInt("maxDepth", -1);
+            var limit = context.Args.GetInt("limit", 0);
+            var includeComponents = context.Args.GetBool("includeComponents", true);
+            var compact = context.Args.GetBool("compact", false);
 
-            var root = PrefabUtility.LoadPrefabContents(prefabPath);
+            // 批次内前面几条指令可能刚改过这个 Prefab：优先读会话里的内存态，
+            // 否则读到的是磁盘上"最后一次提交"的样子，会把已经改好的节点看成不存在
+            GameObject sessionRoot;
+            var borrowed = PrefabEditSession.TryGetOpen(prefabPath, out sessionRoot);
+            var root = borrowed ? sessionRoot : PrefabUtility.LoadPrefabContents(prefabPath);
             if (root == null)
             {
                 throw new CommandArgumentException(context.CommandId, "prefab",
@@ -1059,51 +1405,91 @@ namespace Aketsuki.UnityMcp.Editor
 
             try
             {
-                var total = 0;
                 var instances = 0;
-                var nodes = Visit(root.transform, 0, maxDepth, ref total, ref instances);
+                // 三个开关默认值等于旧行为，见 NodeTreeWalker 类注释
+                var walker = new NodeTreeWalker(maxDepth, limit, includeComponents, compact);
+
+                // 「是不是嵌套实例」只对 Prefab 有意义，所以留在本指令里用回调注入，
+                // 不塞进 scene.hierarchy 也在用的共享遍历器
+                walker.ExtraNodeInfo = (item, node) =>
+                {
+                    if (AttachInstanceInfo(item, node))
+                    {
+                        instances++;
+                    }
+                };
+                // compact 大纲只标实例根：内部节点也带状态的话，13 个实例会变成几十条噪音注释
+                walker.OutlineSuffix = node =>
+                {
+                    if (!IsInstanceRoot(node))
+                    {
+                        return null;
+                    }
+
+                    instances++;
+                    return DescribeInstanceRoot(node);
+                };
 
                 var result = JsonValue.NewObject();
                 result.Set("prefab", JsonValue.Of(prefabPath));
-                result.Set("count", JsonValue.Of(total));
+                result.Set("maxDepth", JsonValue.Of(maxDepth));
+                result.Set("limit", JsonValue.Of(limit));
+                result.Set("includeComponents", JsonValue.Of(includeComponents));
+
+                if (compact)
+                {
+                    var lines = new List<string>();
+                    walker.AppendOutline(root.transform, 0, lines);
+                    result.Set("compact", JsonValue.Of(true));
+                    result.Set("outline", JsonValue.Of(string.Join("\n", lines.ToArray())));
+                    result.Set("outlineLines", JsonValue.Of(lines.Count));
+                }
+                else
+                {
+                    var node = walker.BuildJson(root.transform, 0);
+                    result.Set("nodes", node ?? JsonValue.Null);
+                }
+
+                result.Set("count", JsonValue.Of(walker.Count));
                 result.Set("instanceCount", JsonValue.Of(instances));
-                result.Set("nodes", nodes);
-                return CommandResult.Ok(
-                    $"Prefab 共 {total} 个节点（maxDepth={maxDepth}"
-                    + (instances > 0 ? $"，其中 {instances} 个是嵌套 Prefab 实例" : string.Empty) + "）",
-                    result);
+                // 必须在遍历**之后**落字段：走满 limit 是遍历过程中才知道的，
+                // 放在前面会写出 truncated=false 却同时说着"已截断"（2026-11-24 实测踩到）
+                result.Set("truncated", JsonValue.Of(walker.Truncated));
+
+                var detail = $"maxDepth={maxDepth}";
+                if (limit > 0)
+                {
+                    detail += $"，limit={limit}";
+                }
+
+                if (instances > 0)
+                {
+                    // 截断时只统计到写出的那部分；限定写在 TruncatedHint 里，
+                    // 这里再套一层括号会变成"（…（仅已写出部分））"
+                    detail += $"，其中 {instances} 个是嵌套 Prefab 实例";
+                }
+
+                var message = compact
+                    ? $"Prefab 大纲：{walker.Count} 行（{detail}）"
+                    : $"Prefab 共 {walker.Count} 个节点（{detail}）";
+                return CommandResult.Ok(message + walker.TruncatedHint(), result);
             }
             finally
             {
-                PrefabUtility.UnloadPrefabContents(root);
+                // 借来的会话副本由 PrefabEditSession 负责卸载
+                if (!borrowed)
+                {
+                    PrefabUtility.UnloadPrefabContents(root);
+                }
             }
 #else
             throw new CommandException($"指令 '{context.CommandId}' 只能在编辑器内执行");
 #endif
         }
 
-        private static JsonValue Visit(Transform node, int depth, int maxDepth, ref int total, ref int instances)
-        {
-            total++;
-            var item = SceneQueryCommandsUtil.NodeToJson(node);
-            item.Set("childCount", JsonValue.Of(node.childCount));
-            AttachInstanceInfo(item, node, ref instances);
-
-            var children = JsonValue.NewArray();
-            if (maxDepth < 0 || depth < maxDepth)
-            {
-                for (var i = 0; i < node.childCount; i++)
-                {
-                    children.Add(Visit(node.GetChild(i), depth + 1, maxDepth, ref total, ref instances));
-                }
-            }
-
-            item.Set("children", children);
-            return item;
-        }
-
         /// <summary>
-        /// 给节点补上"我是不是嵌套 Prefab 实例、来自哪个资产"（FEAT-016 顺带的缺口之二）。
+        /// 给节点补上"我是不是嵌套 Prefab 实例、来自哪个资产"（FEAT-016 顺带的缺口之二），
+        /// 返回<b>是否是实例根</b>——计数交给调用方，否则 JSON 与 compact 两条路径会各数一遍。
         /// <para>
         /// 原来树里看不出实例身份：嵌套实例在 YAML 里是 <c>!u!1001</c> 的 PrefabInstance 块，
         /// 排查"这个节点为什么没跟着源 Prefab 变"只能回头翻 YAML。
@@ -1112,22 +1498,20 @@ namespace Aketsuki.UnityMcp.Editor
         /// </para>
         /// <para>非实例节点不加字段（而不是加 <c>false</c>）：老调用方解析不受影响，树也不会平白变大。</para>
         /// </summary>
-        private static void AttachInstanceInfo(JsonValue item, Transform node, ref int instances)
+        private static bool AttachInstanceInfo(JsonValue item, Transform node)
         {
             var status = PrefabUtility.GetPrefabInstanceStatus(node.gameObject);
             if (status == PrefabInstanceStatus.NotAPrefab)
             {
-                return;
+                return false;
             }
 
             // 注意：实例**内部**的节点（比如 RedDot 下的 sign）GetPrefabInstanceStatus 也是 Connected，
             // 所以"是不是实例"和"是不是实例根"是两件事。计数只数根，
             // 否则一个带 3 个子节点的实例会被记成 4 个实例，跟 YAML 里的 PrefabInstance 块对不上。
-            var nearestRoot = PrefabUtility.GetNearestPrefabInstanceRoot(node.gameObject);
-            var isRoot = nearestRoot == node.gameObject;
+            var isRoot = IsInstanceRoot(node);
             if (isRoot)
             {
-                instances++;
                 item.Set("isPrefabInstanceRoot", JsonValue.Of(true));
             }
 
@@ -1143,6 +1527,31 @@ namespace Aketsuki.UnityMcp.Editor
                     item.Set("sourceAsset", JsonValue.Of(assetPath));
                 }
             }
+
+            return isRoot;
+        }
+
+        /// <summary>是不是嵌套 Prefab 实例的根（实例内部节点不算，见 AttachInstanceInfo 的注释）</summary>
+        private static bool IsInstanceRoot(Transform node)
+        {
+            if (PrefabUtility.GetPrefabInstanceStatus(node.gameObject) == PrefabInstanceStatus.NotAPrefab)
+            {
+                return false;
+            }
+
+            return PrefabUtility.GetNearestPrefabInstanceRoot(node.gameObject) == node.gameObject;
+        }
+
+        /// <summary>
+        /// compact 大纲里的实例根标注：<c>&lt;Connected&gt; Assets/X.prefab</c>。
+        /// 只标根——内部节点也标的话，一个 3 层实例会变成三条重复注释。
+        /// </summary>
+        private static string DescribeInstanceRoot(Transform node)
+        {
+            var status = PrefabUtility.GetPrefabInstanceStatus(node.gameObject);
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(node.gameObject);
+            var assetPath = source != null ? AssetDatabase.GetAssetPath(source) : null;
+            return "<" + status + ">" + (string.IsNullOrEmpty(assetPath) ? string.Empty : " " + assetPath);
         }
     }
 
@@ -1176,9 +1585,12 @@ namespace Aketsuki.UnityMcp.Editor
                 return PrefabEditUtil.EditPrefab(context, normalized, root =>
                 {
                     var node = SetComponentFieldCommand.ResolvePrefabTarget(root, targetSpec, context);
+                    // 先抓 GameObject：挂 Graphic 这类组件会把 Transform 换成 RectTransform，
+                    // 换完之后旧的 Transform 引用就"已被销毁"，再读 .name/.parent 直接抛异常（BUG-023）
+                    var nodeObject = node.gameObject;
                     var added = PrefabEditUtil.AddComponents(
-                        node.gameObject, new[] { typeName }, context, require, false);
-                    return BuildResult(node, typeName, added, normalized);
+                        nodeObject, new[] { typeName }, context, require, false);
+                    return BuildResult(nodeObject.transform, typeName, added, normalized);
                 });
             }
 
@@ -1191,9 +1603,11 @@ namespace Aketsuki.UnityMcp.Editor
                     $"找不到物体 '{targetSpec}'");
             }
 
+            // 同 Prefab 分支：先抓 GameObject，再挂组件（挂 UI 组件会换掉 Transform，见 BUG-023）
+            var targetObject = target.gameObject;
             var sceneAdded = PrefabEditUtil.AddComponents(
-                target.gameObject, new[] { typeName }, context, require, true);
-            return BuildResult(target, typeName, sceneAdded, null);
+                targetObject, new[] { typeName }, context, require, true);
+            return BuildResult(targetObject.transform, typeName, sceneAdded, null);
 #else
             throw new CommandException($"指令 '{context.CommandId}' 只能在编辑器内执行");
 #endif
@@ -1317,6 +1731,96 @@ namespace Aketsuki.UnityMcp.Editor
                 return CommandResult.Ok(
                     $"已从 {prefabPath} 删除节点 {path}"
                     + (keepChildren && childCount > 0 ? "（子节点已上移到父节点）" : "（含子树）"),
+                    data);
+            });
+#else
+            throw new CommandException($"指令 '{context.CommandId}' 只能在编辑器内执行");
+#endif
+        }
+    }
+
+    /// <summary>
+    /// 把 Prefab 资产内<b>已有</b>的节点挂到另一个父节点下（prefab 域的 gameobject.setParent）。
+    /// <para>
+    /// 为什么必须有这条：<c>gameobject.setParent</c> 只在<b>当前已加载场景</b>里找节点，
+    /// Prefab 编辑模式的预览场景不在 <c>SceneManager.loadedScenes</c> 里，所以 prefab 资产内想挪节点，
+    /// 此前只能「duplicateNode 新节点 + 重绑字段 + removeNode 旧节点」——那会换掉 GameObject 本体，
+    /// 所有指向它的序列化引用（Inspector 里拖的字段、EventTrigger 的 target…）一并断成 null。
+    /// 本指令直接 <c>SetParent</c>，fileID 不变，引用全部原样保留。
+    /// </para>
+    /// <para>
+    /// <c>index</c> 决定落在兄弟里的哪个位置：UI 的绘制顺序就是兄弟顺序（后来者在上），
+    /// 把背景挪到条目之前要靠它；缺省 -1 = 追加到末尾。
+    /// </para>
+    /// <para>参数：prefab（必填）、target（必填，要移动的节点路径）、parent（必填，目标父节点路径，
+    /// 空串 = Prefab 根）、keepWorldPosition（默认 true）、index（默认 -1）</para>
+    /// </summary>
+    [Command("prefab.setParent", Description = "把 Prefab 资产内的节点挂到另一个父节点下（保留引用与摆位）",
+        Usage = "prefab: string, target: string, parent: string, keepWorldPosition: bool, index: int",
+        EditorOnly = true)]
+    public sealed class PrefabSetParentCommand : ICommand
+    {
+        public CommandResult Execute(CommandContext context)
+        {
+#if UNITY_EDITOR
+            var prefabPath = PrefabEditUtil.NormalizePrefabPath(context, context.Args.RequireString("prefab"));
+            var targetSpec = context.Args.RequireString("target");
+            var parentSpec = context.Args.RequireString("parent");
+            var keepWorldPosition = context.Args.GetBool("keepWorldPosition", true);
+            var index = context.Args.GetInt("index", -1);
+
+            return PrefabEditUtil.EditPrefab(context, prefabPath, root =>
+            {
+                var node = SetComponentFieldCommand.FindInPrefab(root, targetSpec);
+                if (node == null)
+                {
+                    throw new CommandArgumentException(context.CommandId, "target",
+                        $"Prefab '{prefabPath}' 里找不到节点 '{targetSpec}'");
+                }
+
+                if (node.parent == null)
+                {
+                    throw new CommandArgumentException(context.CommandId, "target",
+                        "不能移动 Prefab 根节点（根节点必须唯一）");
+                }
+
+                var parent = parentSpec.Length == 0
+                    ? root.transform
+                    : SetComponentFieldCommand.FindInPrefab(root, parentSpec);
+                if (parent == null)
+                {
+                    throw new CommandArgumentException(context.CommandId, "parent",
+                        $"Prefab '{prefabPath}' 里找不到目标父节点 '{parentSpec}'（空串表示根节点）");
+                }
+
+                // 挂到自己 / 自己的子孙下会成环；Unity 不拦，这里直接报错更清楚
+                if (parent == node || parent.IsChildOf(node))
+                {
+                    throw new CommandArgumentException(context.CommandId, "parent",
+                        $"不能把 {node.name} 挂到它自己或它的子孙"
+                        + $"（{PrefabEditCommandsUtil.BuildNodePath(parent)}）下面");
+                }
+
+                var oldPath = PrefabEditCommandsUtil.BuildNodePath(node);
+                node.SetParent(parent, keepWorldPosition);
+                if (index >= 0)
+                {
+                    node.SetSiblingIndex(index);
+                }
+
+                var parentPath = PrefabEditCommandsUtil.BuildNodePath(parent);
+                var data = JsonValue.NewObject();
+                data.Set("prefab", JsonValue.Of(prefabPath));
+                data.Set("oldPath", JsonValue.Of(oldPath));
+                data.Set("path", JsonValue.Of(PrefabEditCommandsUtil.BuildNodePath(node)));
+                data.Set("parentPath", JsonValue.Of(parentPath));
+                data.Set("siblingIndex", JsonValue.Of(node.GetSiblingIndex()));
+                data.Set("keepWorldPosition", JsonValue.Of(keepWorldPosition));
+
+                return CommandResult.Ok(
+                    $"已把 {oldPath} 挂到 {parentPath} 下"
+                    + $"（siblingIndex={node.GetSiblingIndex()}，"
+                    + (keepWorldPosition ? "保持世界摆位" : "沿用原 local 值") + "）",
                     data);
             });
 #else

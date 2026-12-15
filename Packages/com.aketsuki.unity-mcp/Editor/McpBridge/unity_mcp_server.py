@@ -63,6 +63,10 @@ TARGET_FAIL_TTL = 3.0
 # 指令列表缓存有效期（tools/list 会频繁调用）
 COMMANDS_TTL = 60.0
 
+# 编译等待的宽限期（秒）：asset.compile 异步返回，刚下发时"编辑器空闲"很正常，
+# 宽限期内没等到任何编译证据就继续等，超时才认定"这次没触发编译"（与 send.py 同口径）
+COMPILE_START_GRACE = 5.0
+
 INSTRUCTIONS = (
     "这是 Unity 编辑器的指令通道：一条连接即可操作本机所有工程。"
     "调用前不需要手动启动服务，编辑器启动时会自动拉起 HTTP 桥；"
@@ -491,14 +495,18 @@ class TargetPool(object):
         return "\n".join(lines)
 
     def _resolve_name(self, value):
-        """工程名 → 工程根。重名/查不到都直接报错，绝不猜一个。"""
-        root, hits = send.find_project_root_by_name(value)
+        """工程名 → 工程根。**必须全名**（2026-11-11 拍板）；重名/只对上一部分都直接报错。"""
+        root, hits, near = send.find_project_root_by_name(value)
         if root is not None:
             return root
         if hits:
             raise SelectorError(
                 "工程名「%s」匹配到多个工程，请改用完整路径：\n%s"
                 % (value, "\n".join("  " + h for h in hits)))
+        if near:
+            raise SelectorError(
+                "「%s」不是任何工程的全名（target 必须写完整工程名或工程根路径）。是不是要选：\n%s"
+                % (value, "\n".join("  " + os.path.basename(os.path.normpath(h)) for h in near)))
         raise SelectorError(
             "找不到工程名匹配「%s」的 Unity。可调用 unity_targets 查看当前开着的工程。"
             % value)
@@ -621,6 +629,34 @@ def _split_type_token(text):
     return text[:i], text[i:]
 
 
+def _is_simple_identifier(text):
+    """`frame` / `V` / `onDirty` 这类候选值；`(rect|transform|none)` 这种带括号的不算。"""
+    if not text or text[0].isdigit():
+        return False
+    for ch in text:
+        if not (ch.isascii() and (ch.isalnum() or ch == "_")):
+            return False
+    return True
+
+
+def _split_alternatives(text):
+    """把 `a|b|c` 拆成候选列表；不是纯候选列表时返回 None。
+
+    只认「整段都是简单标识符、且至少两个候选」的写法。`string(rect|transform|none)`
+    里的 `|` 在括号内，语义是"这个字符串取三种值之一"，整段仍是一个 string，不能拆。
+    """
+    if "|" not in text:
+        return None
+
+    parts = [part.strip() for part in text.split("|")]
+    if len(parts) < 2:
+        return None
+    for part in parts:
+        if not _is_simple_identifier(part):
+            return None
+    return parts
+
+
 def _type_to_schema(type_text):
     text = (type_text or "").strip()
 
@@ -628,11 +664,30 @@ def _type_to_schema(type_text):
         # [x,y,z] / [...] / [w,h] —— 一律当数组；元素类型无法从 usage 精确得知
         return {"type": "array", "description": text}
 
+    # `a|b|c` 有两种完全不同的语义，必须分开处理：
+    #   ① 取值列表（frame|window|full、info|warn|error、V|D|I|W|E|F|A）——没有一个候选是类型名，
+    #      本质是"字符串，取这几个值之一"。以前这里落到"未知类型"分支，连 type 都不给。
+    #   ② 真·联合类型（string|object、int|string、number|array）——**不能只留第一个候选**：
+    #      schema 会因此把另一半合法写法判成类型错误（target 传 {"scene":..} 就是典型）。
+    alternatives = _split_alternatives(text)
+    if alternatives is not None:
+        mapped = [_TYPE_ALIASES.get(part.lower()) for part in alternatives]
+        known = [item for item in mapped if item]
+
+        if not known:
+            return {"type": "string", "description": "可选：%s" % " / ".join(alternatives)}
+
+        if len(known) == len(alternatives) and len(set(known)) == 1:
+            # 同义候选（int|integer）：它就是那一个类型
+            return {"type": known[0], "description": text}
+
+        return {"description": text + "（任选其中一种写法）"}
+
     name, rest = _split_type_token(text)
     schema_type = _TYPE_ALIASES.get(name.lower())
 
     if schema_type is None:
-        # 未知类型（target / vertical|horizontal / any / 空）：不限制，把原文写进描述
+        # 未知类型（target / any / 空）：不限制，把原文写进描述
         if not text:
             return {"description": "任意 JSON 值"}
         return {"description": text if name.lower() != "any" else text + "（任意 JSON 值）"}
@@ -1152,6 +1207,7 @@ def tool_compile_and_wait(arguments):
     deadline = time.time() + timeout
     # 编译请求是异步的：先给它一点时间进入 compiling，再判定"已结束"
     time.sleep(0.4)
+    started_at = time.time()
     idle_hits = 0
     seen_compiling = False
     while time.time() < deadline:
@@ -1170,7 +1226,19 @@ def tool_compile_and_wait(arguments):
         else:
             idle_hits += 1
             if idle_hits >= 2:
-                break
+                if seen_compiling:
+                    break
+                # 只看到空闲还不够：编译可能还没开始（asset.compile 异步返回，见
+                # AssetCompileCommand 注释）。报告时间戳换了、或宽限期过了才收工（BUG-022）。
+                try:
+                    probe = _fetch_compile_report(bridge, limit=0)
+                except BridgeError:
+                    probe = None
+                if isinstance(probe, dict) and probe.get("finishedUtc") != before_finished:
+                    break
+                if time.time() - started_at >= COMPILE_START_GRACE:
+                    break
+                idle_hits = 0
         time.sleep(0.4)
     else:
         return _text_result("等待编译超时（%.0f 秒）。编译可能仍在进行，可用 unity_status 复查。" % timeout,

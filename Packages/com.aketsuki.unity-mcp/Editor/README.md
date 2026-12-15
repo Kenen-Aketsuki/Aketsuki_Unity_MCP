@@ -68,7 +68,9 @@ Assets/Script/ExternalCommandSystem/
     │   ├── AssetImportCommand.cs  asset.importSprite（项目外图片导入为 Sprite，支持九宫格）
     │   ├── DiagnosticsCommands.cs  asset.compileReport / console.read（编译反馈闭环）
     │   ├── PrefabCommands.cs     ui.savePrefab（场景节点保存为 Prefab）
-    │   ├── PrefabEditCommands.cs  prefab.addNode / duplicateNode / instantiatePrefab / replaceWithInstanceOf / renameNode / tree / removeNode / component.add（Prefab 资产编辑）
+    │   ├── PrefabEditCommands.cs  prefab.addNode / duplicateNode / instantiatePrefab / replaceWithInstanceOf / renameNode / setActive / tree / removeNode / component.add（Prefab 资产编辑）
+    │   ├── PrefabEditSession.cs  批次内的 Prefab 编辑会话（同 prefab 只 Load 一次、逐条提交、失败丢弃）
+    │   ├── LayoutDriveProbe.cs   布局驱动字段写入提示（m_SizeDelta / m_AnchoredPosition 会被布局重建打回）
     │   ├── EditorStateCommands.cs  editor.play / editor.stop / editor.state（Play 模式受控进出与状态查询）
     │   ├── ComponentGetCommands.cs  component.get / scene.inspect（字段读取，SerializedObject 全量快照）
 │   ├── CleanupCommand.cs        command.cleanup（清理指令目录下已执行/归档的文件）
@@ -376,14 +378,14 @@ CommandRegistry.Default.RegisterInstance("my.cmd", new MyCommand(dependency));
 | `file.read` | 读文本文件 | `path`(必填), `variable`, `log` |
 | `gameobject.create` | 创建 GameObject | `name`, `position`, `primitive`, `parent`, `tag` |
 | `gameobject.destroy` | 删除 GameObject | `target`(必填) |
-| `gameobject.setActive` | 设置节点激活状态（"老模块留着不删只隐藏"的常态需求）；`includeChildren` 可连同子树 | `target`(必填), `active`(默认 true), `includeChildren`(默认 false) |
+| `gameobject.setActive` | 设置节点激活状态（"老模块留着不删只隐藏"的常态需求）；`includeChildren` 可连同下一级子节点。带 `prefab` 参数时转投 Prefab 资产（与 `component.setField` 同口径）——**没这个参数时它会去找场景**，prefab 编辑模式下极易误改场景实例（IMPR-017），现在命中场景实例会给 warning | `target`(必填), `active`(默认 true), `includeChildren`(默认 false), `prefab`(可选) |
 | `gameobject.rename` | 重命名节点 | `target`(必填), `name`(必填) |
 | `gameobject.setProperty` | 设置 **GameObject 自身**属性（`layer` / `tag` / `isStatic`）——这些不在任何组件上，`component.setField` 够不着。`layer` 可传数字 0-31 或层名（`"UI"`），`includeChildren` 可连同整棵子树一起刷；返回受影响节点数 | `target`(必填), `layer`, `tag`, `isStatic`, `includeChildren`(默认 false) |
 | `gameobject.setParent` | 改变节点父级（RectTransform 用 `worldPositionStays` 语义） | `target`(必填), `parent`(必填), `keepWorldPosition`(默认 true) |
 | `gameobject.duplicate` | 在场景内复制节点（含子树，引用默认指向原节点，不做重映射，与 `prefab.duplicateNode` 口径一致） | `target`(必填), `name`(默认 `原名_Copy`), `parent`(默认同级), `includeChildren`(默认 true), `keepWorldPosition`(默认 true) |
 | `gameobject.instantiate` | 实例化 Prefab 到场景（保留 Prefab 连接） | `asset`(必填), `parent`, `name`, 布局参数, `select` |
 | `gameobject.find` | 按名称/类型/路径查找节点，返回完整路径与组件清单（绑字段前先用它确认目标）；每个节点带 `layer`/`layerName`/`tag`/`isStatic` | `query`(必填), `all`, `maxCount` |
-| `scene.hierarchy` | 列出某节点子树（含组件类型、激活状态、`layer`/`layerName`/`tag`/`isStatic`）；不给 `target` 列出所有场景根 | `target`, `maxDepth` |
+| `scene.hierarchy` | 列出某节点子树（含组件类型、激活状态、`layer`/`layerName`/`tag`/`isStatic`）；不给 `target` 列出所有场景根。`compact:true` 改出缩进文本大纲（`outline`，实测 502 节点：249 KB → 29 KB）；`limit` 是**写出节点数**预算，走满置 `truncated` 并给调参提示；`includeComponents:false` 时组件只留 Transform/RectTransform（与 `runtime.hierarchy` 同口径，实测只省 5%，大头是 path），默认 true 保持旧行为 | `target`, `maxDepth`, `limit`(默认 0 不限), `includeComponents`(默认 true), `compact`(默认 false) |
 | `component.setField` | 给任意组件的字段/属性赋值（含 `[SerializeField]` 私有字段）；解析失败**绝不静默置零**。`field` 支持 **`m_` 前缀自动兼容**（写 `m_Enabled` 或 `enabled` 等价）与 **`A.B.C` 嵌套路径**（如 `m_Colors.m_PressedColor`）。`value` 支持：节点/类型选择器/ `asset:` 引用、数字/布尔/字符串/枚举/向量（`[x,y,z]` 或 `{"x":1,"y":1}`）、颜色（`#RRGGBB` / `[r,g,b,a]`）；**数组 / `List<T>` 字段传 JSON 数组**（逐元素按同一套规则转换，
 元素可以是枚举、向量、颜色、结构体，也可以是节点/资源引用；见 IMPR-007）；**结构体整体赋值**（`Color`/`Vector*`/`Rect`/ `ColorBlock`/`SpriteState`/`Navigation`/`AnimationTriggers` 等，传对象按子字段名逐个灌，失败信息会列出可写子字段）。**反射写不进的只读属性**（典型：`ParticleSystem` 的 `main`/`shape`/`emission` 等模块）会自动退到 **SerializedObject 写入通道**，可直接写 `main.startSize.scalar`、`shape.radius` 这类"模块名 + 属性路径"（`component.get` 读回来的 `InitialModule.startSize.scalar` 这类原生序列化路径同样可用）。 | `target`(必填；Prefab 模式下空串=Prefab 根), `component`(必填), `field`(必填), `value`, `prefab` |
 | `component.get` | 读取组件字段当前值（与 setField 对称）；`field` 省略返回全部可序列化字段；`field` 支持**点号嵌套路径**（`m_Colors.normalColor`，也自动补 `m_` 前缀，写 `colors.normalColor` 同样命中）与旧口径的尾段名；引用返回 `{path,name,type}`；**Play 模式运行时值也读得到** | `target`(必填), `component`(必填), `field`, `prefab` |
@@ -396,11 +398,21 @@ CommandRegistry.Default.RegisterInstance("my.cmd", new MyCommand(dependency));
 | `prefab.instantiatePrefab` | 在 Prefab 资产内嵌一个**真正的嵌套 Prefab 实例**（`PrefabUtility.InstantiatePrefab`，结果 `instanceStatus=Connected`，源资产改了它跟着变）。`prefab.duplicateNode` 复制嵌套实例得到的是**展开的普通节点树**（断链），要保连接就用这条 | `prefab`(必填), `asset`(必填), `parent`(默认根), `name`, `index` |
 | `prefab.replaceWithInstanceOf` | 把已有的**展开节点**（断链平铺树）一步替换成 Prefab 实例：原地实例化 → 复用旧节点布局 → 删旧节点，省掉「建新的 + 手工搬布局 + 删旧的」三步。`layout` 默认 `rect`（RectTransform 时搬 anchors/pivot/sizeDelta/anchoredPosition，另外 localPosition/Rotation/Scale 一律搬），`transform` 只搬 TRS，`none` 不动。`keepChildren:true` 把旧子节点搬到新实例下；旧节点已是 `Connected` 实例时默认拒绝（会丢 override），`force:true` 放行。不支持替换根节点 | `prefab`(必填), `target`(必填), `asset`(必填), `name`(默认沿用旧名), `layout`(默认 rect), `keepChildren`(默认 false), `force`(默认 false) |
 | `prefab.renameNode` | 给 Prefab 资产内的节点改名（`gameobject.rename` 只认当前场景，prefab 域要用这条）。返回 `oldName`/`oldPath`，并提示按名字 `Find` 的代码会失效 | `prefab`(必填), `target`(必填), `name`(必填) |
-| `prefab.tree` | 列出 Prefab 资产的节点树（路径/组件/激活态，只读）。嵌套实例节点带 `isPrefabInstance`/`isPrefabInstanceRoot`/`instanceStatus`/`sourceAsset`，顶层另有 `instanceCount`（**只数实例根**） | `prefab`(必填), `maxDepth` |
+| `prefab.setActive` | 开关 Prefab 资产内节点的激活态（`prefab` 域的 `gameobject.setActive`，IMPR-017）。`includeChildren` 与场景版同口径（只切一级子节点），结果回显 `changedCount` | `prefab`(必填), `target`(必填), `active`(默认 true), `includeChildren`(默认 false) |
+| `prefab.tree` | 列出 Prefab 资产的节点树（路径/组件/激活态，只读）。嵌套实例节点带 `isPrefabInstance`/`isPrefabInstanceRoot`/`instanceStatus`/`sourceAsset`，顶层另有 `instanceCount`（**只数实例根**）。与 `scene.hierarchy` 同款 `limit`/`includeComponents`/`compact`；compact 大纲的实例根行尾标 `<Connected> Assets/X.prefab` | `prefab`(必填), `maxDepth`, `limit`(默认 0 不限), `includeComponents`(默认 true), `compact`(默认 false) |
+| `prefab.setParent` | 把 Prefab 资产内**已有**节点挂到另一个父节点下（`prefab` 域的 `gameobject.setParent`）。`gameobject.setParent` 只在当前已加载场景里找节点，Prefab Stage 的预览场景不在 `loadedScenes` 里，所以 prefab 资产内挪节点必须用这条。与「duplicateNode + 重绑字段 + removeNode」的区别：`SetParent` 不换 GameObject 本体，fileID 不变，**所有指向它的序列化引用原样保留**。`index` 决定在兄弟里的落点（UI 绘制顺序=兄弟顺序，后来者在上），缺省 -1=追加末尾。禁止移动根节点，禁止挂到自身或自身子孙（成环） | `prefab`(必填), `target`(必填), `parent`(必填；空串=Prefab 根), `keepWorldPosition`(默认 true), `index`(默认 -1) |
 | `prefab.removeNode` | 删除 Prefab 资产内节点（含子树）；`keepChildren:true` 把子节点上移到父再删自身；禁止删根节点 | `prefab`(必填), `target`(必填), `keepChildren`(默认 false) |
 | `prefab.delete` | 删除 Prefab 资产文件（`AssetDatabase.DeleteAsset`，路径过白名单） | `prefab`(必填) |
 | `addressables.addEntry` | 把资产注册为 Addressable 条目（地址缺省=资产路径，组缺省 Default Group；未装 Addressables 的工程报友好错误不炸编译，全部走反射） | `asset`(必填), `address`, `group`, `labels` |
 | `addressables.removeEntry` | 移除 Addressable 条目（不动资产文件；条目不存在时报错） | `asset`(必填) |
+| `animator.controller.create` | 新建 `AnimatorController` 资产（`cleanup` 缺省清掉自动生成的空默认状态，使状态机从空开始）。**实测坑**：`CreateAnimatorControllerAtPath` 建出来的层 `m_DefaultWeight` 是 **0**，权重 0 的层等于不参与混合（动画"完全没生效"且不报任何错），所以本指令**无条件**把首层权重写成 `weight`（默认 1） | `path`(必填), `layer`, `weight`(默认 1), `overwrite`(默认 false), `cleanup`(默认 true), `addressable`(默认 false) |
+| `animator.parameter.add` | 加参数（`Trigger` / `Bool` / `Float` / `Int`），可同时给默认值。Trigger 没有默认值，传了 `default` 会 warning 而不是静默吞掉 | `controller`(必填), `name`(必填), `type`(默认 Trigger), `default` |
+| `animator.parameter.remove` | 删参数，**先清掉引用它的过渡条件**再删（Unity 直接删会留下"永远不触发"的条件）；回报 `removedConditions` / `touchedTransitions` | `controller`(必填), `name`(必填) |
+| `animator.state.add` | 往某一层加状态，可同时绑工程内已有的 `.anim`、设默认状态、给图位置（不给 `position` 时按状态数自动往右排）。同名状态直接报错并列出该层现有状态 | `controller`(必填), `name`(必填), `layer`, `motion`, `default`, `position`, `tag`, `speed`, `writeDefaultValues` |
+| `animator.state.remove` | 删状态；是默认状态时先清 `defaultState` 再删，并 warning 提醒重新指定 | `controller`(必填), `name`(必填), `layer` |
+| `animator.transition.add` | 加过渡。`from` / `to` 支持保留字 `AnyState` / `Entry` / `Exit`：`AnyState→状态`、`Entry→状态`（**不支持条件**，传了 warning）、`状态→Exit`、`状态→状态` 四种组合都走这条。**`hasExitTime` 默认 false**（条件满足即切；默认 true 会让"加了 trigger 却没反应"变成常态）。条件在创建**之前**全部校验（参数存在 + 模式与参数类型兼容），不合法直接失败、不留半条过渡 | `controller`(必填), `from`(必填), `to`(必填), `layer`, `conditions`, `hasExitTime`, `exitTime`, `duration`, `hasFixedDuration`, `canTransitionToSelf` |
+| `animator.transition.remove` | 删过渡（默认删**全部** `from→to` 匹配项；`index` 只删第 N 条）。0 命中报错并提示先用 `controller.get` 看实际结构 | `controller`(必填), `from`(必填), `to`(必填), `layer`, `index` |
+| `animator.controller.get` | **只读**：参数 / 层 / 状态 / 过渡 / 条件全量读回（替代"把 `.controller` 当 YAML 硬啃"）。`layer` 省略读全部层；`maxTransitions` 默认 200 防爆量，截断时标 `truncated` | `controller`(必填), `layer`, `includeTransitions`(默认 true), `maxTransitions` |
 | `editor.play` | 进入 Play 模式（会触发域重载，服务随后自动恢复）。**敏感操作：默认需人工确认**，见 §5.6。进 Play 前先采样内存水位，超阈值直接拒绝并说明代价，`force:true` 放行（**只作用于本指令**，编辑器自己的 Play 按钮不受影响），见 §5.7 | `force`(默认 false) |
 | `editor.stop` | 退出 Play 模式（幂等）。**敏感操作：默认需人工确认**，见 §5.6 | - |
 | `editor.state` | 查询编辑器状态（isPlaying/isPaused/isCompiling/isUpdating/willChangePlayMode）；另附 `memory` 内存水位采样，可进 Play 前先查 | - |
@@ -430,9 +442,9 @@ CommandRegistry.Default.RegisterInstance("my.cmd", new MyCommand(dependency));
 | `command.cleanup` | 清理指令目录下"用过"的文件与缓存截图，防膨胀。作用域严格限制在指令目录（含任意层子目录）内，删前二次校验，绝不越界。`target`：`done`(默认，只清 `_done`)/`files`(只清根下未归档 `.json`)/`screenshots`(只清子目录里的 `*.png/jpg`)/`all`(三者都清)；`olderThanMinutes` 按修改时间过滤（**截图默认 60**，按时间差豁免、不看自然日）；`dryRun` 只统计不删 | `target`, `olderThanMinutes`, `dryRun` |
 | `consent.list` | 列出敏感操作确认记录（pending / allowed / rejected / expired / failed），新的在前 | `limit`(默认 10，上限 50) |
 | `consent.fetch` | 查询某次确认的结果；返回成功只代表"查到了记录"，结论看 `data.state` | `id`(必填，即上一条指令返回的 `consentId`) |
-| `capture.scene` | 截 SceneView 当前画面（**含 Gizmos / 网格 / Overlay**），存 PNG；结果里带 `path` + `mimeType`，MCP 桥会自动把图片内联回给 AI | `path`, `crop`, `view`, `select`, `scale` |
-| `capture.game` | 截 GameView：Play 中走窗口截屏（所见即所得）；**编辑模式下降级为相机渲染，不含 Overlay UI**（`warnings` 会明说） | `path`, `crop`, `select`, `scale` |
-| `capture.prefab` | 截 Prefab 编辑模式的画面（复用 SceneView 截屏，含 Gizmos）；未打开时 `openPrefab:true` 可自动进入编辑模式（**有副作用**） | `path`, `crop`, `view`, `select`, `scale`, `prefab`, `openPrefab` |
+| `capture.scene` | 截 SceneView 当前画面（**含 Gizmos / 网格 / Overlay**），存 PNG；结果里带 `path` + `mimeType`，MCP 桥会自动把图片内联回给 AI | `crop`, `view`, `select`, `scale` |
+| `capture.game` | 截 GameView：Play 中走窗口截屏（所见即所得）；**编辑模式下降级为相机渲染，不含 Overlay UI**（`warnings` 会明说） | `crop`, `select`, `scale` |
+| `capture.prefab` | 截 Prefab 编辑模式的画面（复用 SceneView 截屏，含 Gizmos）；未打开时 `openPrefab:true` 可自动进入编辑模式（**有副作用**）。`frame` 默认 **true**：截图前直接把 SceneView 相机框到 Prefab 内容（或 `frameTarget` 指的那个节点）上，不再依赖人手按 `F`——prefab 写操作会把 Stage 相机重置成空白 / 吊远，写后立刻截图必踩（IMPR-024） | `crop`, `view`, `select`, `scale`, `prefab`, `openPrefab`, `frame`(默认 true), `frameTarget` |
 
 > **指令文件生命周期（防膨胀）**：`command.cleanup` 用于事后批量清理已攒下的指令文件；控制台窗口另有「执行后删除文件」(`DeleteAfterRun`) 开关——开启后 `CommandAutoRunner` 在指令文件执行成功后**直接删除该文件**，且**优先于**「归档到 `_done`」。`DeleteAfterRun` 是全局偏好（默认关），与 `ArchiveAfterRun` 同处控制台；HTTP 下发路径本就不落盘文件，无需清理。
 >
@@ -666,13 +678,18 @@ Modal_Confirm              (铺满全屏)
 
 | 参数 | 适用 | 说明 |
 | --- | --- | --- |
-| `path` | 全部 | 输出 PNG。默认 `<指令目录>/screenshots/<view>-latest.png`，**覆盖写**，不堆积历史图 |
 | `crop` | 全部 | `frame`(默认，相机视口) / `window`(整个 EditorWindow) / `full`(整个 Unity 窗口) |
 | `view` | scene / prefab | `SceneView` 索引；缺省取 `lastActiveSceneView`。没有打开任何 SceneView 时**直接失败**，不替你开窗 |
 | `select` | 全部 | 截图前临时选中某节点，截完还原。**注意下面这条限制** |
 | `scale` | 全部 | 后置缩放（0.1–4，默认 1）。CPU 双线性，不走 `Graphics.Blit`（线性色彩空间下 Blit 会改颜色） |
 | `prefab` | prefab | Prefab 资产路径或名字；不给则要求当前已在 Prefab 编辑模式 |
 | `openPrefab` | prefab | `true` 时自动 `PrefabStageUtility.OpenPrefab` 进入编辑模式（**有副作用**，默认 false） |
+
+**输出路径不再接受参数**（2026-11-23）：一律写到 `<工程根>/Temp/UnityMcpScreenshots/<targettype>_<时间戳>.png`，
+时间戳精确到毫秒，同毫秒重名追加序号，不覆盖旧图。`Temp` 不入库也不被 Unity 当资产导入。
+旧版 `path` 参数已从 schema 移除；即使强传也**只忽略 + 写 warning**，绝不拿来当输出目标
+——曾有人把 `path` 误填成 Prefab 资产路径，一张 22KB 的 PNG 直接覆盖了 `.prefab`。
+`command.cleanup target=screenshots` 只清指令目录里的旧截图，不会碰这个新目录。
 
 **不提供 `width` / `height`**：窗口截屏的分辨率由窗口决定，声称能设尺寸只会骗人。
 要固定尺寸就用 `scale` 后置缩放，或者看返回里的实际像素。
@@ -681,7 +698,7 @@ Modal_Confirm              (铺满全屏)
 
 ```jsonc
 {
-  "path": "D:/…/screenshots/scene-latest.png",
+  "path": "D:/…/Temp/UnityMcpScreenshots/scene_20261123-171234-567.png",
   "mimeType": "image/png",              // 有这个字段的，MCP 桥会自动内联图片
   "view": "scene",
   "width": 1070, "height": 509,         // 实际像素，不是请求值
@@ -1047,6 +1064,57 @@ HTTP 早已返回 `pending`，客户端不依赖编辑器同步响应）。
 
 ---
 
+## 5.8 动画资产（`animator.*`）：状态机装配
+
+补这块的起因：把一个面板从 `MonoBehaviour` 换成项目标准基类（要 Animator 上四个 Trigger +
+五个状态 + `Exit` 末帧把 `CanvasGroup` 拉到 0）时，**指令集里一条都做不到**——
+`Animator` 只能当普通组件读写（`component.setField` 换 `m_Controller` 正常），
+但没有任何指令能创建或编辑 `AnimatorController` / `AnimationClip` 本身。
+最后的解法是"撞"：全工程扫带 `OnEnter`/`OnExit` 的 controller，找到一个 clip 绑定路径恰好和
+自己的子节点同名的，再把子节点改名去凑 —— 纯属巧合，换个面板就没退路。
+
+为什么不手写 `.controller` YAML：它靠一堆 `fileID` 互相引用（StateMachine ↔ State ↔ Transition ↔
+Condition），还要和 `m_DefaultState` / `m_AnyStateTransitions` / 每个 State 的 `m_Transitions` 四方对齐。
+错一个 fileID **不报错**，表现只是"controller 打开是空的"或"过渡永远不触发"——
+和后文"控制台诊断"里那些静默失效一样难查。走编辑器 API，交叉引用由 Unity 自己维护。
+
+**范围：只做状态机装配，不做 clip 曲线写入。** `AnimationUtility.SetEditorCurve` 的 binding
+（`type` / `propertyName` / `path` 三元组）写错同样是静默不生效，需要单独的验证面；
+当前工程里能复用的现成 clip 足够用，等真有需求再单开一条。
+
+### 两个实测出来的坑（改代码前先读）
+
+1. **`CreateAnimatorControllerAtPath` 建出来的层 `m_DefaultWeight` 是 0**（2026-11-19 实测，2022.3）。
+   权重 0 的层等于不参与混合：动画看起来"完全没生效"，控制台一个字都不报。
+   `animator.controller.create` 因此**无条件**把首层权重写成 `weight`（默认 1）——
+   这段不要优化成"值不同才写"，上一版就是那么写的，结果默认值恰好是 1，短路后照样留下 0。
+2. **Trigger 是可以做过渡条件的**，且模式恒为 `If`。所以别按"Trigger 不能当条件"去校验——
+   那会把最常用的 `Empty --OnEnter--> Enter` 直接拦死。反过来 Bool 只能 `If` / `IfNot`，
+   Float / Int 只能比较类（`Greater` / `Less` / `Equals` / `NotEqual`），写反了 Unity 也是静默不触发，
+   所以指令在创建过渡**之前**就校验，不合法直接失败、不留半条过渡。
+
+### `hasExitTime` 为什么默认 false
+
+Unity 新建过渡默认 `hasExitTime = true`：条件满足了还得等当前动画播到 `exitTime` 才切。
+对"trigger 一到就切"这类需求，表现就是"加了 trigger 却没反应"，而这正是这套指令要消灭的坑。
+所以本指令口径是**条件满足即切换**，要等动画播完请显式传 `hasExitTime:true`（配 `exitTime` / `duration`）。
+
+### 已知边界
+
+- `AnyState → Exit` 不支持：`AnimatorStateMachine.AddAnyStateTransition` 只接受具体状态，
+  没有通向 `Exit` 的重载。要"任何状态都能收尾"，给需要收尾的状态各加一条 `状态 → Exit`，
+  或统一进一个 `Exit` 状态。
+- `Entry → 状态` 的过渡**没有条件**（Unity 模型如此），传了 `conditions` 会 warning 并忽略。
+- 只处理**层内的顶层状态**与顶层状态机：嵌套子状态机（`ChildAnimatorStateMachine`）里的状态
+  读写不到，`controller.get` 只回报 `subStateMachineCount`。
+- 不新建 `AnimationClip`：`state.add` 的 `motion` 只接受工程内已有的 `.anim`，找不到直接报错。
+- `controller.create` 的 `addressable` 默认 **false**（要注册才传 true）。工程的传统做法就是
+  "controller 不单独进 Addressable、跟着引用它的 prefab 走"，所以这里刻意不跟 `ui.savePrefab`
+  的"默认注册"对齐——每建一个 controller 就改一次 Addressables settings 属于噪音。
+  2026-11-19 已确认这条口径（同批确认：`hasExitTime` 默认 false 照旧、`AnyState → Exit` 维持不支持）。
+
+---
+
 ## 6. 自动激活机制（重点：低开销）
 
 `Editor/CommandAutoRunner.cs` 用 `[InitializeOnLoad]` 自动启动，只做一件事——指令注册：
@@ -1081,6 +1149,7 @@ HTTP 早已返回 `pending`，客户端不依赖编辑器同步响应）。
 | `DryRun` | 只记录将要执行的指令，不产生副作用 |
 | 嵌套 | `batch` / `file.run` 最多 8 层，且 `file.run` 有循环引用检测 |
 | 未知参数 | **不改行为、只警告**：参数传了但指令没读、`usage` 里也没声明时，回一条"未知参数：root, depth（本指令可用：target, maxDepth）"。落在响应顶层 `warnings[]` 与 `records[].warnings`，结论行也会带"另有 N 条警告"。刻意不抛异常——多塞 `note` 这类上下文字段的老调用方不该因此失败 |
+| Prefab 写指令的批次会话 | 同一批次（一次请求 / 一个 `batch`）内对**同一个 Prefab** 的多条写指令共用一份 `LoadPrefabContents` 结果：每条成功后提交一次（`SaveAsPrefabAsset`），批次结束统一 `Unload`（`PrefabEditSession`，BUG-018）。指令失败即丢弃会话——该条指令改到一半的节点不会跟着落盘，磁盘停在上一条成功指令的状态。收益：① 不会再出现"后一条重新从磁盘加载 → 整文件写回时把前一条的新节点写没"（返回全是 `ok:true`，只有 `git diff` 看得出来）；② 60 条同 prefab 指令从 60 次加载降到 1 次。`prefab.tree` / `component.get` 在批次内读的是会话里的内存态，不是磁盘旧值。若该 Prefab 正开在 Prefab 编辑模式，写指令结果里会带 warning（Stage 的 Auto Save 会用旧副本覆盖资产） |
 | 报告 | `CommandRunReport` 提供 成功/失败/跳过 计数、逐条记录与耗时 |
 
 ---

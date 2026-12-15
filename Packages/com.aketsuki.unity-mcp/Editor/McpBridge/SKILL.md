@@ -31,7 +31,8 @@ python scripts/send.py send <文件>.json --request-id <ID>  # 幂等下发（�
 python scripts/send.py cancel                 # 请求协作式取消当前批次
 python scripts/send.py compile                # 编译 + 等待 + 回传错误（改 .cs 后的闭环）
 python scripts/send.py seq <步骤>.json         # 顺序执行多步，步间由客户端等待（跨帧节奏）
-python scripts/send.py status --target <工程>   # 跨工程：按工程名/路径定位另一个工程的编辑器
+python scripts/send.py status --target <工程>   # 跨工程：按工程全名/路径定位另一个工程的编辑器
+python scripts/send.py prune [--dry-run]       # 清全局索引里指向已删工程的条目（不连编辑器）
 ```
 
 客户端从 `<工作空间>/.workbuddy/UnityEditCommand/.http-info.<projectHash>` 读取端口与令牌，
@@ -50,19 +51,24 @@ python scripts/send.py status --target <工程>   # 跨工程：按工程名/路
 暴露给 CLI，三种写法等价，都能落到同一个工程根：
 
 ```bash
-python scripts/send.py status --target MyUnityProject    # 工程名（也支持部分匹配）
+python scripts/send.py status --target MyUnityProject    # 工程名（**必须全名**，子串不认）
 python scripts/send.py status --target D:/Work/MyUnityProject # 工程根路径（盘符随本机）
 python scripts/send.py status --target ".../.http-info.df0c4d80"          # 信息文件
 ```
 
 - 名字有歧义（两个同名 clone）时**报错并列出全部候选**，绝不猜一个 —— 猜错等于把指令发进别人工程。
-- **全名精确命中优先，子串命中只是兜底**，且时**一定**会提示实际连的是谁。
-  2026-11-07 实际踩到：`--target A` 而 A 的索引条目当时不在（正在重编译），
-  于是回落到名字以 `A` 开头的 `A_back`，指令差点发进隔壁工程；提示只写了 stderr，
-  而调用方只读 stdout，等于没提示。现在这类提示会同时出现在**报告顶部**（`--json` 模式仍只走 stderr）。
-  **跨工程下发时请写完整工程名或工程根路径**，别指望前缀。
-- 全局索引条目在工程关掉、目录挪走之后**不会自己消失**（编辑器退出不撤条目，域重载也刻意保留）。
-  所以按名字选址会滤掉磁盘上已不存在的工程根；`unity_targets` 的 `probe=true` 才是判活的那一步。
+- **只认全名**（2026-11-11 拍板）。子串/前缀**一律拒绝**，报错里会把"名字含这段字"的工程名列出来，
+  让你照着改。
+  起因：2026-11-07 `--target A` 而 A 的索引条目当时不在（正在重编译），脚本回落到名字以 `A` 开头的
+  `A_back`，指令差点发进隔壁工程。当时只加了一句提示（还只写 stderr）——调用方照样会踩，
+  所以改成硬拒绝：**宁可让你多打几个字，也不许静默换工程**。
+- 名字以 **全局索引里写的那个为准**，它通常是**工程根目录名**，可能与自己记的别名（部署脚本里的
+  `targets[].name`、平时口头叫的短名）并不相同。报错会把索引里的条目原样列出来——照着抄那一个，
+  或者干脆给工程根路径。
+- 全局索引条目**可能残留**：编辑器崩溃/被强杀时不撤条目。按名字选址会先滤掉磁盘上已不存在的工程根；
+  想清干净用 `send.py prune`（服务端每次发布索引时也会顺手清一遍，判据都是"`projectPath` 指向的目录没了"）。
+  注意 prune 只按"目录不存在"判死、**不按时间删**——"最近没打开但工程还在"的条目会保留。
+  `unity_targets` 的 `probe=true` 才是判活的那一步。
 - 指定后进入**严格选址**：只认 `projectPath` 完全一致的编辑器，连不上就失败，绝不降级到隔壁工程。
 - `--target` 与 `--project-root` 是同一件事，同时给会直接报错。
 - 不带 `--target` 且本工作区一个端点都连不上时，报错里会列出全局索引里的其它工程，
@@ -240,7 +246,18 @@ Unity 没启动时 `tools/list` 仍会在半秒内返回元工具，调用会得
 `save` / `create` / `delete`（※ 敏感操作，会弹确认框）
 
 **Prefab**（`prefab.*`）：`tree` 看结构、`addNode` / `removeNode` / `delete` / `renameNode` /
-`duplicateNode` 改结构、`instantiatePrefab` 放场景、`replaceWithInstanceOf` 换成实例
+`duplicateNode` 改结构、`setActive` 开关节点、`instantiatePrefab` 放场景、`replaceWithInstanceOf` 换成实例
+
+> **同一个 prefab 的多条写指令可以放进同一个批次。** 以前每条都独立 `Load → Save → Unload`，
+> 中间任何东西拿到旧副本（PrefabStage 的 Auto Save、异步导入）就会把新节点整体写没，
+> 而返回全是 `ok:true`（BUG-018）。现在整批共用一份内存副本、逐条提交、批次结束统一卸载；
+> `prefab.tree` / `component.get` 在批次里读到的也是内存态，不是磁盘旧值。**别再为了"稳"把它拆成 seq。**
+> 反过来说：某条指令失败时，它改到一半的节点不会落盘（磁盘停在上一条成功指令的状态）。
+
+> **改 prefab 里的激活态请用 `prefab.setActive`，别用 `gameobject.setActive`。**
+> 后者只在当前已加载场景里找节点；在 prefab 编辑模式下同一个层级路径会命中**场景里的实例**，
+> 改了场景文件还返回成功（IMPR-017）。现在给 `gameobject.setActive` 带 `prefab` 参数也能改资产，
+> 且命中场景实例时会明确 warning。
 
 **UI**（`ui.*`）：`canvas` / `uiRoot` / `node` / `button` / `image` / `text` / `tmpText` /
 `savePrefab`
@@ -248,6 +265,12 @@ Unity 没启动时 `tools/list` 仍会在半秒内返回元工具，调用会得
 **组件**（`component.*`）：`add` / `remove` / `get` / `setField` / `setFields`（多字段原子写）
 
 **资源**（`asset.*`）：`refresh` / `save` / `compile` / `compileReport` / `importSprite`
+
+**动画**（`animator.*`，装状态机用）：`controller.create`（新建，缺省把首层权重写成 1——
+`CreateAnimatorControllerAtPath` 建的层 `m_DefaultWeight` 是 0，权重 0 等于不参与混合）/
+`parameter.add` / `parameter.remove` / `state.add` / `state.remove` /
+`transition.add`（`from`/`to` 认 `AnyState` / `Entry` / `Exit` 保留字，`hasExitTime` 默认 false）/
+`transition.remove` / `controller.get`（只读，别再去硬啃 `.controller` 的 YAML）
 
 **编辑器**（`editor.*`）：`state` 只读、`play`※ / `stop`※ 进出 Play（敏感操作）
 
@@ -299,6 +322,19 @@ Unity 没启动时 `tools/list` 仍会在半秒内返回元工具，调用会得
 `asset.compileReport` 的摘要在这种情况下会明确写成「这一次编译请求被拒，代码没有被编译：…」，
 并附上"最近一次真正完成的编译在何时"；`data.rejectedReason` 非空 / `requestedUtc` 比
 `finishedUtc` 新，是同一件事的机读判据。**摘要说"成功"而 `rejectedReason` 非空时，以被拒为准。**
+
+**要证明"这次真的编出来了"，看磁盘产物，别看 `Library/ScriptAssemblies/` 的时间戳**：
+`compile --clean` 干净重编之后，如果产物与上一版逐字节相同，Unity 的增量复制会**跳过**
+`Library/ScriptAssemblies/<程序集>.dll`，mtime 停在旧值——只看它会得出"编译压根没跑"的结论。
+可信判据：`Library/Bee/artifacts/*.dag/`（含 `post-processed/`）下同名 dll 的 mtime、
+`lastCompile.finishedUtc` 与 `durationMs`，再按 UTF-16LE 在二进制里搜新加的类型名 / 方法名，
+确认符号真的进了程序集。三条对上才算"这次的代码编出来了"。
+
+**离线编译工具（`unity_offline_compile.py`）只是参考，且它曾经假绿**：它对 asmdef 程序集是
+「按 asmdef 目录实扫 + 并上 Unity 生成的 csproj 清单」，早期只扫 `Assets/`，
+于是 `Packages/` 下的 UPM 包一个文件都扫不到、退回读那份**滞后的 csproj**，
+把新写的类报成一屏假 `CS0103`（"当前上下文中不存在名称 Xxx"，而文件明明在盘上）。
+看到这类"名称不存在"而文件确实存在时，先怀疑工具，不要怀疑代码。
 
 **编译错误 vs 运行时错误**：上面管的是"编不编得过"。若编译通过但跑起来异常
 （NullReferenceException、资源缺失等），用 `console.read`：
@@ -385,7 +421,7 @@ Unity 没启动时 `tools/list` 仍会在半秒内返回元工具，调用会得
 典型用法：
 
 ```bash
-# 1) 先看一眼当前场景（默认覆盖写 <指令目录>/screenshots/scene-latest.png）
+# 1) 先看一眼当前场景（固定写到 <工程根>/Temp/UnityMcpScreenshots/scene_<时间戳>.png）
 send.py capture.scene
 
 # 2) 只看画面、不要工具栏：crop=window 是整窗，frame 是相机视口
@@ -396,7 +432,16 @@ send.py capture.game
 
 # 4) 截一个没打开的 Prefab（会切换编辑器当前编辑对象，有副作用）
 send.py capture.prefab prefab=Assets/GameRes/.../ShopView.prefab openPrefab=true
+
+# 5) 只框某个节点（frame 默认就是 true，这里点名要框谁）
+send.py capture.prefab prefab=Assets/GameRes/.../ShopView.prefab frameTarget=Canvas/Panel/List
 ```
+
+**`capture.prefab` 默认 `frame: true`（IMPR-024）。** prefab 写操作后 PrefabStage 的相机常被重置，
+下一张图就是空白蓝底或"镜头吊到很远"；`select` 又救不回来（它不触发 FrameSelected）。
+所以指令内部直接按包围盒设 `pivot` / `size`（UI 还会转正 + 正交），不依赖任何人按 `F`。
+想保留自己调好的取景就显式传 `frame: false`；返回的 `data.frame` 会写清框了谁、用的什么投影。
+（副作用：相机位置会被这次 framing 改掉。）
 
 MCP 通道下**不需要自己去读那个 PNG**：结果里带 `path` + `mimeType` 的，桥会自动把图片内联成
 image content（单张上限 2 MB，超了只回路径）。
@@ -423,6 +468,9 @@ image content（单张上限 2 MB，超了只回路径）。
    "哪个字段不对"。先截图定位，再用文本查值，比盲调字段快得多。
 6. **`openPrefab:true` 会把编辑器当前编辑对象切走**，而且场景有未保存改动时本指令会拒绝执行
    （避免弹保存框把主线程卡住）。切完记得自己提醒用户回到原场景。
+7. **`capture.*` 不接受 `path`**（2026-11-23）：输出固定到 `<工程根>/Temp/UnityMcpScreenshots/<targettype>_<时间戳>.png`。
+   千万别把 Prefab 资产路径填到 `path` —— 旧版本会直接把 PNG 覆盖写到那个 `.prefab` 上（真出过事故）。
+   现在即使传了也只会被忽略并记一条 warning；`prefab` 参数才是给截图指定目标的那个。
 
 ## 运行时指令（Play 模式干预，默认关闭）
 
@@ -471,8 +519,22 @@ image content（单张上限 2 MB，超了只回路径）。
 > **`components` 默认只含 Transform / RectTransform（IMPR-018）**：UI 工程里一次 `limit=400`
 > 的快照能回 730 KB，几乎全是每个节点的组件名数组。要看完整组件清单就传
 > `includeComponents: true`；节点上另有 `componentsComplete` 标明这份清单是不是全的，
-> 别把「只剩 Transform」读成「这个节点没有别的组件」。编辑期的 `scene.hierarchy` /
-> `gameobject.find` 不受影响，仍带完整组件。
+> 别把「只剩 Transform」读成「这个节点没有别的组件」。`gameobject.find` 不受影响，
+> 编辑期的 `scene.hierarchy` / `prefab.tree` 也**默认**带完整清单，只有显式传
+> `includeComponents: false` 才裁剪。
+>
+> **编辑期的树也有 `limit` 和 `compact`（FEAT-022，2026-11-24）**：`scene.hierarchy` /
+> `prefab.tree` 的参数是 `target`(或 `prefab`) / `maxDepth` / `limit` / `includeComponents` / `compact`。
+> `limit`（默认 0 = 不限）量的是**写出的节点数**，走满即停、置 `truncated`，结论行给
+> 「调大 limit 或加 maxDepth」的提示——`maxDepth` 造成的缺口不算 `truncated`，那是你要的深度。
+> **`compact: true` 别忽视**：不出 JSON 树，改出缩进文本大纲 `outline`（每行
+> `缩进 + name + [组件]`），实测 `prefab.tree` 154 节点 **86.6 KB → 10.6 KB**、
+> `scene.hierarchy` 502 节点 **249 KB → 29 KB**，看一眼结构够用；
+> 代价是没有 `path` / `selectPath` / `instanceId`，**要回喂给 `component.setField` 之类就得用非 compact**，
+> 或者先用 `gameobject.find` 定位。`prefab.tree` 的 compact 会在实例根行尾标 `<Connected> Assets/X.prefab`。
+> 结论是 `Prefab 大纲：N 行` 还是 `共 N 个节点`，一眼能看出走的是哪条路。
+> 顺带一个实测结论：`includeComponents: false` 只省 **5%**（组件名本来只占 15% 上下，
+> 大头是三个全路径串），**压体积要靠 `compact` 或 `limit`，不要指望裁组件**。
 | `runtime.click` | EventSystem 注入点击 | `target` 或 `position` / `button` / `clicks` / `direct` |
 | `runtime.scroll` | 向 ScrollRect 注入拖拽序列 | `target` / `direction` / `amount` / `mode` / `steps` |
 | `runtime.input` | 写 TMP/UGUI 输入框并触发提交回调 | `target` / `text` / `append` / `submit` |
@@ -764,9 +826,11 @@ HTTP 状态码只表示"请求是否被处理"，**业务结果看 body 里的 `
      客户端据此枚举全部候选；编辑器每秒自检主文件，被别的进程删掉会自动补写。
   5. 应急：用 `--url http://127.0.0.1:<真实端口>/` 直连编辑器本体（令牌通用，因为存在 EditorPrefs 里）；
      确认要发给非编辑器端点就加 `--force`。
-- **不要用抢焦点 / 置顶的方式去"唤醒" Unity。** 实测 `SetForegroundWindow`、`SetWindowPos(HWND_TOPMOST)`
+- **诊断「泵死了」时不要用抢焦点 / 置顶的方式去"唤醒" Unity。** 实测 `SetForegroundWindow`、`SetWindowPos(HWND_TOPMOST)`
   都唤不醒一个不跑主循环的进程，反而有副作用（TOPMOST 会挡住 Win+Tab，且被超时中断时恢复代码可能跑不到）。
-  要诊断就看进程命令行与端口归属，不要动用户的窗口。
+  要诊断就看进程命令行与端口归属，不要用这个当诊断手段。
+  **例外（IMPR-030）**：泵活着、只是编辑器在后台不重绘时，`prefab.*` 写批次结束会把编辑器提到前台——
+  那是有意为之，不是用来救死进程，且只在「PrefabStage 正开着刚写过的那个 prefab」时触发。
 - **编译期间发指令会导致连接被断**。Unity 重编译会重建 AppDomain，
   服务端会把队列里的请求以「正在重新编译」终结。遇到连接中断就重发一次，不要连续重发。
 - **`asset.importSprite` 之后立刻引用该 sprite 可能拿到 null**。

@@ -53,10 +53,40 @@ MAX_BUSY_WAIT = 600
 # 探测候选端点用的短超时：连不上要快速放弃，别让一次 status 拖住整条命令
 PROBE_TIMEOUT = 3.0
 
+# compile 的等待节奏。asset.compile 是异步的：指令在编译真正开始前就返回了
+# （见 EditorCommands.AssetCompileCommand 的注释），所以刚下发时的"编辑器空闲"完全正常，
+# 不能据此判定编译结束 —— 必须等出"编译真的发生过"的证据（见 cmd_compile）。
+COMPILE_POLL_SECONDS = 0.4
+COMPILE_IDLE_HITS = 2
+COMPILE_START_GRACE = 5.0
+
 # /v1/status 响应里的身份块字段名（与服务端 HttpIdentityFields.Key 一致）
 IDENTITY_KEY = "identity"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _setup_stdout_encoding():
+    """把 stdout / stderr 固定成 UTF-8。
+
+    报告里有 `⚠`（U+26A0）、`✗`（U+2717）这类符号，GBK 编码表里没有它们。
+    Windows 上 stdout 被重定向到管道时 Python 用 locale 编码（常见 cp936），
+    于是"正要提示你选址有问题"的那几行会先抛 UnicodeEncodeError：
+    用户（或调用它的 AI）看到的不是警告，而是一整段 traceback + 非零退出码。
+    MCP 服务端早就这么做了（`_setup_io`），这里是同一个问题的另一条入口。
+
+    编码本身已经是 UTF-8 时什么都不做：reconfigure 会重置缓冲策略，没必要动。
+    """
+    for stream, kwargs in ((sys.stdout, {"newline": "\n"}), (sys.stderr, {})):
+        try:
+            if (stream.encoding or "").lower().replace("-", "") == "utf8":
+                continue
+            stream.reconfigure(encoding="utf-8", errors="replace", **kwargs)
+        except Exception:  # noqa: BLE001 —— 强化失败不该让客户端起不来
+            pass
+
+
+_setup_stdout_encoding()
 
 
 def find_workspace_root(start):
@@ -291,7 +321,7 @@ def load_primary_info(explicit_path=None):
 
 GLOBAL_TARGETS_SUBDIR = ("Aketsuki", "UnityMcp", "targets")
 
-# 选址过程中产生的、必须让人看见的提示（目前只有"名字只命中子串"一种）。
+# 选址过程中产生的、必须让人看见的提示（目前没有产生点，保留通道给以后）。
 # 攒起来由 print_report 打到 **stdout**：只走 stderr 的提示会被"只读 stdout"的脚本漏掉。
 TARGET_NOTICES = []
 
@@ -394,12 +424,16 @@ def target_from_info_path(info_path, timeout=PROBE_TIMEOUT):
 
 
 def find_project_root_by_name(name):
-    """在全局索引里按工程名（或名字的一部分）找工程根。
+    """在全局索引里按工程名**全名**找工程根（2026-11-11 拍板：必须全名）。
 
-    匹配优先级：**全名精确命中** > 子串唯一命中。
+    返回 (root, exact_hits, near_misses)：
 
-    唯一命中才算数：多个工程同名的常见情形（两个 clone）必须由调用方显式区分，
-    猜一个的代价是把指令发到别人工程里去。
+    - ``root``：唯一全名命中时的工程根；没有命中或有歧义时为 None
+    - ``exact_hits``：全名命中的工程根列表（两个同名 clone 时长度 > 1）
+    - ``near_misses``：**只是名字里含这段字**的工程根，仅供报错时提示"是不是要写它"
+
+    以前子串唯一命中也会被接受（`game` 命中 `game_client`），但那是把"我猜"当成"你要的"：
+    两个名字互为前缀时，指令会静默落进另一个工程——写错工程是事故级，所以现在一律要求全名。
 
     索引条目在工程被关掉 / 目录被挪走之后**不会自己消失**（编辑器退出不撤条目，域重载也刻意保留，
     见 CommandHttpServer.DeleteInfoFile）。所以这里要滤掉磁盘上已经不存在的工程根，
@@ -407,11 +441,11 @@ def find_project_root_by_name(name):
     """
     key = (name or "").strip()
     if not key:
-        return None, []
+        return None, [], []
 
     lowered = key.lower()
     exact = []
-    partial = []
+    near = []
     for item in list_global_targets():
         identity = item.get(IDENTITY_KEY) or {}
         project_name = (identity.get("projectName") or "").strip()
@@ -421,22 +455,25 @@ def find_project_root_by_name(name):
         if project_name.lower() == lowered:
             exact.append(project_path)
         elif lowered in project_name.lower():
-            partial.append(project_path)
+            near.append(project_path)
 
-    hits = exact or partial
     # 去重：同一工程可能有多个编辑器实例写了同一条
-    unique = []
-    seen = set()
-    for path in hits:
-        norm = os.path.normcase(os.path.normpath(path))
-        if norm in seen:
-            continue
-        seen.add(norm)
-        unique.append(path)
+    def unique(paths):
+        out = []
+        seen = set()
+        for path in paths:
+            norm = os.path.normcase(os.path.normpath(path))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            out.append(path)
+        return out
 
-    if len(unique) == 1:
-        return unique[0], unique
-    return None, unique
+    exact = unique(exact)
+    near = unique(near)
+    if len(exact) == 1:
+        return exact[0], exact, near
+    return None, exact, near
 
 
 def _is_unity_project(path):
@@ -487,27 +524,21 @@ def resolve_target_selector(value):
         return None, None, ("--target 看起来是路径但不存在：%s\n"
                             "  要按工程名选，直接写名字（如 MyUnityProject）。" % expanded), []
 
-    root, hits = find_project_root_by_name(text)
+    root, hits, near = find_project_root_by_name(text)
     if root:
-        # 名字是**子串**匹配（`--target game` 也能命中 game_client）。
-        # 唯一命中就直接用，但必须明说实际连的是谁：`game` 与 `game_client`
-        # 互为前缀，静默近似会让人以为在操作 A，指令其实落进了 B（写错工程是事故级）。
-        actual = os.path.basename(os.path.normpath(root))
-        lowered = text.lower()
-        if actual.lower() != lowered:
-            notice = ("'%s' 按名字部分匹配到工程 %s（%s），不是精确命中。\n"
-                      "      要精确锁定请给完整工程名或工程根路径。" % (text, actual, root))
-            TARGET_NOTICES.append(notice)
-            # stderr 给人看；stdout 那份由 print_report 补上 ——
-            # 只写 stderr 的提示会被"只读 stdout"的脚本和 agent 漏掉（2026-11-07 实际漏过一次，
-            # 于是以为自己在操作 A，指令其实进了名字以 A 开头的 B）。
-            sys.stderr.write("提示：" + notice + "\n")
         return root, None, None, []
     if hits:
         return None, None, (
             "工程名 '%s' 命中 %d 个工程，无法确定连哪个：\n%s\n"
             "  把工程的绝对路径原样传给 --target 即可。"
             % (text, len(hits), "\n".join("    " + item for item in hits))), hits
+    if near:
+        # 只写子串命中过、全名对不上：一律拒绝，但把"你要写的那个"直接点出来
+        lines = ["'%s' 不是任何工程的全名（--target 必须写完整工程名或工程根路径）：" % text]
+        for path in near:
+            lines.append("    %-24s %s" % (os.path.basename(os.path.normpath(path)), path))
+        lines.append("  写法示例：--target %s" % os.path.basename(os.path.normpath(near[0])))
+        return None, None, "\n".join(lines), near
 
     live = list_global_targets()
     lines = ["找不到名叫 '%s' 的工程。" % text]
@@ -952,6 +983,21 @@ def print_report(payload, as_json=False):
         print("  修完再重试；自愈流程见 SKILL.md")
         print()
 
+    # 顶层 warnings 是 IMPR-013 的「未知参数」提示，服务端摘要里写着"见 warnings"；
+    # 人类可读输出不打印它，这句提示就成了空头支票（IMPR-027）。位置和 failures 一样放前面，
+    # 免得被长长的 records 淹掉。
+    warnings = payload.get("warnings") or []
+    if warnings:
+        print()
+        print("⚠ %d 条警告（通常是参数名写错或不被支持，指令可能没按预期执行）：" % len(warnings))
+        for item in warnings:
+            print("  #%s %-24s %s" % (
+                item.get("index", "?"),
+                item.get("id", "?"),
+                item.get("warning", ""),
+            ))
+        print()
+
     records = payload.get("records") or []
     for record in records:
         status = record.get("status", "?")
@@ -1385,11 +1431,15 @@ def cmd_cancel(client, args):
     return 0
 
 
-def fetch_compile_report(client, limit=50):
-    """读取服务端的编译报告；旧版服务端没有该指令时返回 None。"""
+def fetch_compile_report(client, limit=50, with_messages=True):
+    """读取服务端的编译报告；旧版服务端没有该指令时返回 None。
+
+    with_messages=False 时只要元信息（finishedUtc / ok / 计数）。
+    "这次编译到底有没有发生"的探测只需要 finishedUtc，别把整份消息列表拖回来。
+    """
     body = json.dumps({"commands": [{
         "id": "asset.compileReport",
-        "params": {"includeMessages": True, "limit": limit},
+        "params": {"includeMessages": bool(with_messages), "limit": limit},
     }]}, ensure_ascii=False)
 
     status, payload, raw = client.call("v1/execute", method="POST", body=body)
@@ -1433,7 +1483,7 @@ def cmd_compile(client, args):
     wait = max(1, args.wait)
     if not args.json:
         print_target_notices()
-    before = fetch_compile_report(client, limit=0)
+    before = fetch_compile_report(client, limit=0, with_messages=False)
     before_finished = (before or {}).get("finishedUtc")
 
     body = json.dumps({"commands": [{"id": "asset.compile", "params": {"clean": args.clean}}]},
@@ -1447,20 +1497,38 @@ def cmd_compile(client, args):
         return 3
 
     sys.stderr.write("已请求编译，等待完成……\n")
-    deadline = time.time() + wait
+    requested_at = time.time()
+    deadline = requested_at + wait
+    # 判据必须是"看见了编译"，不能只看"编辑器空闲"：asset.compile 在编译开始前就返回，
+    # 紧接着的零点几秒里 status 依旧空闲，只数两次空闲就收工会把"还没开始编译"误读成
+    # "Unity 认为无需重编"（BUG-022，退出码 0 还会让调用方当成编译成功）。
+    # 可接受的证据有三种：status 报 compiling/updating、中途连不上（域重载）、
+    # 报告里的 finishedUtc 换了新的（编译快到两次轮询之间就跑完了）。
     seen_compiling = False
     idle_hits = 0
     while time.time() < deadline:
         st, snapshot, _ = client.call("v1/status")
-        if st == 200 and isinstance(snapshot, dict):
+        if st is None:
+            # 域重载会把服务摘掉几秒，这本身就是"刚编译过"的旁证
+            seen_compiling = True
+            idle_hits = 0
+        elif st == 200 and isinstance(snapshot, dict):
             if snapshot.get("compiling") or snapshot.get("updating"):
                 seen_compiling = True
                 idle_hits = 0
             else:
                 idle_hits += 1
-                if idle_hits >= 2:
-                    break
-        time.sleep(0.4)
+                if idle_hits >= COMPILE_IDLE_HITS:
+                    if seen_compiling:
+                        break
+                    probe = fetch_compile_report(client, limit=0, with_messages=False)
+                    if isinstance(probe, dict) and probe.get("finishedUtc") != before_finished:
+                        break  # 编译已经跑完，报告换新了
+                    if time.time() - requested_at >= COMPILE_START_GRACE:
+                        break  # 宽限期也过了，还没有任何证据：这次确实没触发编译
+                    # 宽限期内还没等到编译开始 —— 多半只是 Unity 晚一帧才响应，重新计数继续等
+                    idle_hits = 0
+        time.sleep(COMPILE_POLL_SECONDS)
     else:
         sys.stderr.write("等待编译超时（%d 秒）。编译可能仍在进行，可用 status 复查。\n" % wait)
         return 4
@@ -1476,7 +1544,8 @@ def cmd_compile(client, args):
 
     if before_finished and report.get("finishedUtc") == before_finished:
         # 已知边缘情形：源码 mtime 变了但 dll 内容哈希未变（或 ADB 缓存），
-        # Unity 认为无需重编。此时明确提示 --force，并尽量给出 mtime 佐证。
+        # Unity 认为无需重编。此时尽量给出 mtime 佐证，并指明真正能强制重建的开关。
+        # 别提示 --force：那是"发给非交互式端点"的开关，跟强制重编无关（BUG-022）。
         hint = ""
         # 工程根：显式 --project-root 优先，否则用 configure() 探明的 EXPECTED_PROJECT
         root = getattr(args, "project_root", None) or globals().get("EXPECTED_PROJECT")
@@ -1485,7 +1554,8 @@ def cmd_compile(client, args):
             if latest and time.time() - latest < 3600:
                 hint = "（检测到最近 1 小时内源码 mtime 有变化）"
         print("没有检测到新的编译：Unity 认为无需重编%s。" % hint)
-        print("确认刚改过代码时，用 --force 强制编译：send.py compile --force")
+        print("确认刚改过代码时，用 --clean 做干净重建（清编译缓存、全量重编，比较慢）：")
+        print("    send.py compile --clean")
         return 0
 
     if report.get("ok"):
@@ -1504,6 +1574,52 @@ def cmd_compile(client, args):
             message.get("column"),
             (message.get("message") or "").strip()))
     return 1
+
+
+def collect_stale_targets():
+    """全局索引里"工程根目录已经不存在"的条目路径列表（prune 用）。"""
+    stale = []
+    for item in list_global_targets():
+        identity = item.get(IDENTITY_KEY) or {}
+        path = (identity.get("projectPath") or "").strip()
+        info_path = item.get("_path")
+        if not info_path:
+            continue
+        # 目录没了 = 工程被删/挪走；这类条目永远活不过来，留着只会让选址报"端点不可达"
+        if path and not os.path.isdir(path):
+            stale.append((info_path, path))
+    return stale
+
+
+def cmd_prune(args):
+    """清掉全局索引里指向"已经不存在的工程目录"的条目。
+
+    只删"目录确实没了"的，不按时间删：刚搬到新路径的工程目录还在，条目该留着。
+    编辑器正在运行时不会撤自己的条目（域重载刻意保留，见 BUG-016），所以陈旧条目会长期堆积。
+    """
+    stale = collect_stale_targets()
+    if not stale:
+        print("全局索引很干净：没有指向不存在目录的条目（%s）" % global_targets_dir())
+        return 0
+
+    print("发现 %d 条陈旧条目（工程目录已不存在）：" % len(stale))
+    for info_path, project_path in stale:
+        print("  %s\n      → %s" % (os.path.basename(info_path), project_path or "(信息里没有 projectPath)"))
+
+    if args.dry_run:
+        print("dry-run：未删除。确认无误后去掉 --dry-run 再跑一次。")
+        return 0
+
+    removed = 0
+    for info_path, _ in stale:
+        try:
+            os.remove(info_path)
+            removed += 1
+        except OSError as error:
+            sys.stderr.write("删除失败 %s：%s\n" % (info_path, error))
+
+    print("已删除 %d 条。" % removed)
+    return 0
 
 
 def cmd_resolve(args):
@@ -1552,8 +1668,11 @@ def build_parser():
         prog="send.py",
         description="向 Unity 编辑器的指令系统下发 JSON 指令",
     )
-    parser.add_argument("command", choices=["ping", "status", "commands", "catalog", "send", "seq", "resolve", "cancel", "compile"],
+    parser.add_argument("command",
+                        choices=["ping", "status", "commands", "catalog", "send", "seq", "resolve",
+                                 "prune", "cancel", "compile"],
                         help="要执行的操作；catalog 读本地清单（不联网），resolve 只做端点定位诊断，"
+                             "prune 清全局索引里指向不存在目录的条目，"
                              "cancel 请求协作式取消，compile 触发编译并回传错误，"
                              "seq 顺序执行多步（步间客户端等待）")
     parser.add_argument("file", nargs="?",
@@ -1621,6 +1740,10 @@ def main(argv=None):
     # 于是"编辑器没开"也能列出上次运行时的指令集。
     if args.command == "catalog":
         return cmd_catalog(args)
+
+    # prune 只动全局索引文件，同样不需要连编辑器
+    if args.command == "prune":
+        return cmd_prune(args)
 
     chosen, candidates, error = discover(args)
     if error:
