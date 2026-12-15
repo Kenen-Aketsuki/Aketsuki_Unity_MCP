@@ -947,7 +947,17 @@ namespace Aketsuki.UnityMcp
                     return byIndex;
                 }
 
+#if UNITY_6000_0_OR_NEWER
+                // Unity 6 起 Scene.handle 不再是 int（换成了 64 位句柄结构），
+                // sceneA.handle.CompareTo(sceneB.handle) 会挑不到 int 重载，转而匹配
+                // MemoryExtensions.CompareTo(ReadOnlySpan<char>, …) 而报 CS7036。
+                // 千万别按提示补 StringComparison —— 那会把句柄按字符序列排序，能过编译但顺序是错的。
+                // 这里只需「不同句柄之间的先后可复现」，用实例 ID 兜底即可；
+                // 主序仍是上面的 buildIndex，语义不受影响。
+                return a.GetInstanceID().CompareTo(b.GetInstanceID());
+#else
                 return sceneA.handle.CompareTo(sceneB.handle);
+#endif
             }
 
             if (a.GetSiblingIndex() != b.GetSiblingIndex())

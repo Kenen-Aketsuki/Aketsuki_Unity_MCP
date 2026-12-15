@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -1731,6 +1731,96 @@ namespace Aketsuki.UnityMcp.Editor
                 return CommandResult.Ok(
                     $"已从 {prefabPath} 删除节点 {path}"
                     + (keepChildren && childCount > 0 ? "（子节点已上移到父节点）" : "（含子树）"),
+                    data);
+            });
+#else
+            throw new CommandException($"指令 '{context.CommandId}' 只能在编辑器内执行");
+#endif
+        }
+    }
+
+    /// <summary>
+    /// 把 Prefab 资产内<b>已有</b>的节点挂到另一个父节点下（prefab 域的 gameobject.setParent）。
+    /// <para>
+    /// 为什么必须有这条：<c>gameobject.setParent</c> 只在<b>当前已加载场景</b>里找节点，
+    /// Prefab 编辑模式的预览场景不在 <c>SceneManager.loadedScenes</c> 里，所以 prefab 资产内想挪节点，
+    /// 此前只能「duplicateNode 新节点 + 重绑字段 + removeNode 旧节点」——那会换掉 GameObject 本体，
+    /// 所有指向它的序列化引用（Inspector 里拖的字段、EventTrigger 的 target…）一并断成 null。
+    /// 本指令直接 <c>SetParent</c>，fileID 不变，引用全部原样保留。
+    /// </para>
+    /// <para>
+    /// <c>index</c> 决定落在兄弟里的哪个位置：UI 的绘制顺序就是兄弟顺序（后来者在上），
+    /// 把背景挪到条目之前要靠它；缺省 -1 = 追加到末尾。
+    /// </para>
+    /// <para>参数：prefab（必填）、target（必填，要移动的节点路径）、parent（必填，目标父节点路径，
+    /// 空串 = Prefab 根）、keepWorldPosition（默认 true）、index（默认 -1）</para>
+    /// </summary>
+    [Command("prefab.setParent", Description = "把 Prefab 资产内的节点挂到另一个父节点下（保留引用与摆位）",
+        Usage = "prefab: string, target: string, parent: string, keepWorldPosition: bool, index: int",
+        EditorOnly = true)]
+    public sealed class PrefabSetParentCommand : ICommand
+    {
+        public CommandResult Execute(CommandContext context)
+        {
+#if UNITY_EDITOR
+            var prefabPath = PrefabEditUtil.NormalizePrefabPath(context, context.Args.RequireString("prefab"));
+            var targetSpec = context.Args.RequireString("target");
+            var parentSpec = context.Args.RequireString("parent");
+            var keepWorldPosition = context.Args.GetBool("keepWorldPosition", true);
+            var index = context.Args.GetInt("index", -1);
+
+            return PrefabEditUtil.EditPrefab(context, prefabPath, root =>
+            {
+                var node = SetComponentFieldCommand.FindInPrefab(root, targetSpec);
+                if (node == null)
+                {
+                    throw new CommandArgumentException(context.CommandId, "target",
+                        $"Prefab '{prefabPath}' 里找不到节点 '{targetSpec}'");
+                }
+
+                if (node.parent == null)
+                {
+                    throw new CommandArgumentException(context.CommandId, "target",
+                        "不能移动 Prefab 根节点（根节点必须唯一）");
+                }
+
+                var parent = parentSpec.Length == 0
+                    ? root.transform
+                    : SetComponentFieldCommand.FindInPrefab(root, parentSpec);
+                if (parent == null)
+                {
+                    throw new CommandArgumentException(context.CommandId, "parent",
+                        $"Prefab '{prefabPath}' 里找不到目标父节点 '{parentSpec}'（空串表示根节点）");
+                }
+
+                // 挂到自己 / 自己的子孙下会成环；Unity 不拦，这里直接报错更清楚
+                if (parent == node || parent.IsChildOf(node))
+                {
+                    throw new CommandArgumentException(context.CommandId, "parent",
+                        $"不能把 {node.name} 挂到它自己或它的子孙"
+                        + $"（{PrefabEditCommandsUtil.BuildNodePath(parent)}）下面");
+                }
+
+                var oldPath = PrefabEditCommandsUtil.BuildNodePath(node);
+                node.SetParent(parent, keepWorldPosition);
+                if (index >= 0)
+                {
+                    node.SetSiblingIndex(index);
+                }
+
+                var parentPath = PrefabEditCommandsUtil.BuildNodePath(parent);
+                var data = JsonValue.NewObject();
+                data.Set("prefab", JsonValue.Of(prefabPath));
+                data.Set("oldPath", JsonValue.Of(oldPath));
+                data.Set("path", JsonValue.Of(PrefabEditCommandsUtil.BuildNodePath(node)));
+                data.Set("parentPath", JsonValue.Of(parentPath));
+                data.Set("siblingIndex", JsonValue.Of(node.GetSiblingIndex()));
+                data.Set("keepWorldPosition", JsonValue.Of(keepWorldPosition));
+
+                return CommandResult.Ok(
+                    $"已把 {oldPath} 挂到 {parentPath} 下"
+                    + $"（siblingIndex={node.GetSiblingIndex()}，"
+                    + (keepWorldPosition ? "保持世界摆位" : "沿用原 local 值") + "）",
                     data);
             });
 #else
